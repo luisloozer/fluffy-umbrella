@@ -309,6 +309,3 @@ class CivicAgentEngine:
             f"Candidate bundles:\n{compact_bundles}"
         )
         return await self._synthesize(prompt, ComparisonSynthesis)
-
-
-
