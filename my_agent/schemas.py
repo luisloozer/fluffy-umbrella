@@ -1,1 +1,206 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+
+class CandidateQuery(BaseModel):
+    """Input criteria identifying a candidate or public official."""
+
+    name: str = Field(min_length=2, max_length=100)
+    state: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
+    cycle: int | None = Field(default=None, ge=2000, le=2100)
+    office: str | None = Field(default=None, min_length=2, max_length=100)
+    topic: str | None = Field(
+        default=None,
+        min_length=2,
+        max_length=200,
+        description="Optional current event or policy topic to focus research on.",
+    )
+
+
+class ResearchQuery(BaseModel):
+    """Strict contest-scoped candidate research query."""
+
+    name: str = Field(min_length=2, max_length=100)
+    state: str = Field(pattern=r"^[A-Z]{2}$")
+    cycle: int = Field(ge=2000, le=2100)
+    office: str = Field(min_length=2, max_length=100)
+    topic: str | None = Field(default=None, min_length=2, max_length=200)
+
+    def to_candidate_query(self) -> CandidateQuery:
+        return CandidateQuery(**self.model_dump())
+
+
+class CurrentEventViewsQuery(BaseModel):
+    """Query for summarizing a politician's documented views on a current event or issue."""
+
+    politician: str = Field(min_length=2, max_length=100)
+    topic: str = Field(min_length=2, max_length=250)
+    state: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
+    cycle: int | None = Field(default=None, ge=2000, le=2100)
+    office: str | None = Field(default=None, min_length=2, max_length=100)
+
+
+class SpeechSummarizeRequest(BaseModel):
+    """Input for summarizing a political speech from transcript text or a public URL."""
+
+    text: str | None = Field(default=None, min_length=50, max_length=200_000)
+    speech_url: str | None = Field(default=None, min_length=10, max_length=2000)
+    speaker: str | None = Field(default=None, min_length=2, max_length=100)
+    title: str | None = Field(default=None, min_length=2, max_length=200)
+    date: str | None = Field(default=None, max_length=40)
+    verify_claims: bool = Field(
+        default=False,
+        description="When true, runs a grounded web search to contextualize verifiable claims.",
+    )
+
+    @model_validator(mode="after")
+    def require_text_or_url(self) -> SpeechSummarizeRequest:
+        if not self.text and not self.speech_url:
+            raise ValueError("Provide either speech 'text' or 'speech_url'.")
+        return self
+
+
+class ComparisonRequest(BaseModel):
+    """Compare two or more politicians side-by-side, optionally focused on specific topics.
+
+    Also accepts legacy `{left, right}` payloads for backward compatibility.
+    """
+
+    candidates: list[CandidateQuery] = Field(min_length=2, max_length=4)
+    topics: list[str] = Field(default_factory=list, max_length=8)
+    same_contest_only: bool = Field(
+        default=False,
+        description="When true, validates that all candidates share state, office, and cycle.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_legacy_pair(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "candidates" not in data and "left" in data and "right" in data:
+            return {
+                "candidates": [data["left"], data["right"]],
+                "topics": data.get("topics", []),
+                "same_contest_only": data.get("same_contest_only", True),
+            }
+        return data
+
+    @model_validator(mode="after")
+    def validate_candidates(self) -> ComparisonRequest:
+        names = [c.name.casefold().strip() for c in self.candidates]
+        if len(set(names)) != len(names):
+            raise ValueError("Select distinct politicians to compare.")
+        if self.same_contest_only:
+            contests = {
+                (
+                    c.state or "",
+                    (c.office or "").casefold().strip(),
+                    c.cycle or 0,
+                )
+                for c in self.candidates
+            }
+            if len(contests) > 1 or any(
+                not c.state or not c.office or not c.cycle for c in self.candidates
+            ):
+                raise ValueError(
+                    "All candidates must share state, office, and cycle when same_contest_only=true."
+                )
+        return self
+
+
+class BallotQuery(BaseModel):
+    address: str = Field(min_length=8, max_length=300)
+    election_id: str | None = Field(default=None, max_length=40)
+
+
+class TranslationRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=30_000)
+    language: str = Field(pattern=r"^[a-z]{2}(-[A-Z]{2})?$")
+
+
+# --- Structured LLM Output Schemas ---
+
+
+class AttributedSource(BaseModel):
+    title: str
+    url: str
+    date: str | None = None
+    source_type: Literal["official_record", "news", "speech_or_statement", "web"] = "web"
+
+
+class AttributedStatement(BaseModel):
+    statement: str
+    attribution: str = Field(description="Who/which source stated or documented this, and when.")
+    kind: Literal["fact", "stated_position", "unverified_claim"] = "stated_position"
+    source_url: str | None = None
+
+
+class CandidateReport(BaseModel):
+    identity_note: str = Field(
+        description="Clarifies matched identity and flags any ambiguity across sources."
+    )
+    background: list[AttributedStatement] = Field(default_factory=list)
+    policies: list[AttributedStatement] = Field(default_factory=list)
+    current_event_views: list[AttributedStatement] = Field(default_factory=list)
+    public_record: list[AttributedStatement] = Field(default_factory=list)
+    feasibility_and_authority: list[str] = Field(
+        default_factory=list,
+        description="Notes on office authority limits and missing cost/implementation evidence.",
+    )
+    missing_evidence: list[str] = Field(default_factory=list)
+    sources: list[AttributedSource] = Field(default_factory=list)
+
+
+class CurrentEventViewsReport(BaseModel):
+    politician: str
+    topic: str
+    summary: str
+    dated_positions: list[AttributedStatement] = Field(default_factory=list)
+    stance_shifts_or_nuance: list[str] = Field(default_factory=list)
+    related_actions: list[AttributedStatement] = Field(default_factory=list)
+    missing_evidence: list[str] = Field(default_factory=list)
+    sources: list[AttributedSource] = Field(default_factory=list)
+
+
+class SpeechClaim(BaseModel):
+    claim: str
+    kind: Literal["verifiable_fact_claim", "policy_proposal", "opinion_or_rhetoric"]
+    quote: str | None = None
+    verification_context: str | None = None
+    source_url: str | None = None
+
+
+class SpeechSummary(BaseModel):
+    speaker: str | None = None
+    title: str | None = None
+    date: str | None = None
+    overview: str
+    main_themes: list[str] = Field(default_factory=list)
+    policy_proposals: list[str] = Field(default_factory=list)
+    claims_and_quotes: list[SpeechClaim] = Field(default_factory=list)
+    omissions_and_caveats: list[str] = Field(default_factory=list)
+    sources: list[AttributedSource] = Field(default_factory=list)
+
+
+class PoliticianPosition(BaseModel):
+    politician: str
+    position: str = Field(description="Concise, source-attributed summary of this politician's position.")
+    source_urls: list[str] = Field(default_factory=list)
+
+
+class IssuePositionRow(BaseModel):
+    issue: str
+    positions: list[PoliticianPosition] = Field(default_factory=list)
+    key_differences: str
+    evidence_gaps: str | None = None
+
+
+class ComparisonSynthesis(BaseModel):
+    overview: str
+    shared_positions: list[str] = Field(default_factory=list)
+    issue_comparisons: list[IssuePositionRow] = Field(default_factory=list)
+    record_contrasts: list[str] = Field(default_factory=list)
+    methodology_note: str
 
