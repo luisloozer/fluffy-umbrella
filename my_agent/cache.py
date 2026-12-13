@@ -180,4 +180,3 @@ class CacheStore:
             "sqlite_entries": db_count,
             "inflight_tasks": len(self._inflight),
         }
-
