@@ -11,7 +11,6 @@ from schemas import (
     ComparisonRequest,
     CurrentEventViewsQuery,
     SpeechSummarizeRequest,
-    TranslationRequest,
 )
 from service import AsyncLoopRunner, CivicService, ServiceError
 
@@ -37,14 +36,66 @@ def run_async(coro: Any, timeout: float = 180.0) -> Any:
     return runner.run(coro, timeout=timeout)
 
 
-def _maybe_translate(text: str, lang: str) -> str:
-    if not text or lang == "en":
-        return text
+_SKIP_TRANSLATE_KEYS = {
+    "url",
+    "source_url",
+    "source_urls",
+    "candidate_url",
+    "kind",
+    "date",
+    "source_type",
+    "bioguide_id",
+    "candidate_id",
+    "id",
+    "state",
+    "cycle",
+    "politician",
+    "speaker",
+}
+
+
+def _collect_strings(obj: Any, out: list[str], key: str | None = None) -> None:
+    if key in _SKIP_TRANSLATE_KEYS:
+        return
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s and not s.startswith(("http://", "https://")):
+            out.append(obj)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_strings(item, out, key=key)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _collect_strings(v, out, key=k)
+
+
+def _apply_translations(obj: Any, mapping: dict[str, str], key: str | None = None) -> Any:
+    if key in _SKIP_TRANSLATE_KEYS:
+        return obj
+    if isinstance(obj, str):
+        return mapping.get(obj, obj)
+    if isinstance(obj, list):
+        return [_apply_translations(item, mapping, key=key) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _apply_translations(v, mapping, key=k) for k, v in obj.items()}
+    return obj
+
+
+def _translate_payload(payload: Any, lang: str) -> Any:
+    """Batch-translate all display strings in a report payload in a single cached call."""
+    if not payload or lang == "en":
+        return payload
+    texts: list[str] = []
+    _collect_strings(payload, texts)
+    if not texts:
+        return payload
+    unique = list(dict.fromkeys(texts))
     try:
-        res = run_async(service.translate_text(TranslationRequest(text=text, language=lang)))
-        return res.get("text", text)
+        res = run_async(service.translate_batch(unique, lang))
+        mapping = dict(zip(unique, res.get("translations", unique)))
+        return _apply_translations(payload, mapping)
     except ServiceError:
-        return text
+        return payload
 
 
 def _render_sources(sources: list[dict[str, Any]]) -> None:
@@ -61,13 +112,13 @@ def _render_sources(sources: list[dict[str, Any]]) -> None:
                 st.markdown(f"- {title}{date}")
 
 
-def _render_attributed_items(title: str, items: list[dict[str, Any]], lang: str = "en") -> None:
+def _render_attributed_items(title: str, items: list[dict[str, Any]]) -> None:
     if not items:
         return
     st.markdown(f"**{title}**")
     for item in items:
-        stmt = _maybe_translate(item.get("statement", ""), lang)
-        attr = _maybe_translate(item.get("attribution", ""), lang)
+        stmt = item.get("statement", "")
+        attr = item.get("attribution", "")
         kind = item.get("kind", "")
         url = item.get("source_url")
         badge = f"`{kind}` " if kind else ""
@@ -92,22 +143,22 @@ def _render_official_records(records: list[dict[str, Any]]) -> None:
 
 def _render_candidate_report(data: dict[str, Any], lang: str = "en") -> None:
     st.caption(data.get("notice", ""))
-    report = data.get("report")
+    report = _translate_payload(data.get("report"), lang)
     if report:
         if report.get("identity_note"):
-            st.info(_maybe_translate(report["identity_note"], lang))
-        _render_attributed_items("Background & Public Service", report.get("background", []), lang)
-        _render_attributed_items("Policy Proposals", report.get("policies", []), lang)
-        _render_attributed_items("Current Event Views", report.get("current_event_views", []), lang)
-        _render_attributed_items("Public Record & Finance", report.get("public_record", []), lang)
+            st.info(report["identity_note"])
+        _render_attributed_items("Background & Public Service", report.get("background", []))
+        _render_attributed_items("Policy Proposals", report.get("policies", []))
+        _render_attributed_items("Current Event Views", report.get("current_event_views", []))
+        _render_attributed_items("Public Record & Finance", report.get("public_record", []))
         if report.get("feasibility_and_authority"):
             st.markdown("**Authority & Feasibility Notes**")
             for note in report["feasibility_and_authority"]:
-                st.markdown(f"- {_maybe_translate(note, lang)}")
+                st.markdown(f"- {note}")
         if report.get("missing_evidence"):
             st.markdown("**Missing Evidence**")
             for gap in report["missing_evidence"]:
-                st.markdown(f"- {_maybe_translate(gap, lang)}")
+                st.markdown(f"- {gap}")
         _render_sources(report.get("sources", []))
     _render_official_records(data.get("records", []))
 
@@ -118,12 +169,17 @@ with st.sidebar:
     st.title("CivicBrief")
     st.caption("Non-partisan speech, current-event, comparison & ballot research.")
     st.markdown("**Configured Services**")
+    trans_label = (
+        f"✅ ({status['translate_provider']})"
+        if status["translate_configured"]
+        else "❌ Missing `GOOGLE_API_KEY`"
+    )
     st.markdown(
         f"- Gemini AI: {'✅' if status['gemini_configured'] else '❌ Missing `GOOGLE_API_KEY`'}\n"
         f"- Ballot Lookup: {'✅' if status['civic_api_configured'] else '❌ Missing `CIVIC_API_KEY`'}\n"
         f"- FEC / Congress / OpenStates: "
         f"{'✅' if (status['fec_configured'] or status['congress_configured'] or status['openstates_configured']) else '⚠️ Optional keys unset'}\n"
-        f"- Cloud Translate: {'✅' if status['translate_configured'] else '⚪ Optional'}"
+        f"- Translation: {trans_label}"
     )
 
     lang_options = {"English": "en", "Español": "es", "Français": "fr", "中文": "zh", "العربية": "ar"}
@@ -131,7 +187,7 @@ with st.sidebar:
         "Report Language",
         options=list(lang_options.keys()),
         disabled=not status["translate_configured"],
-        help="Requires GOOGLE_CLOUD_PROJECT and Cloud Translation credentials.",
+        help="Uses GOOGLE_API_KEY (Gemini) by default, or Cloud Translation if GOOGLE_CLOUD_PROJECT is set.",
     )
     active_lang = lang_options[selected_lang_label] if status["translate_configured"] else "en"
 
@@ -264,35 +320,35 @@ with tab_speech:
             )
             with st.spinner("Analyzing speech..."):
                 res = run_async(service.summarize_speech(req))
-            summary = res["summary"]
+            summary = _translate_payload(res["summary"], active_lang)
             st.markdown("### Overview")
-            st.write(_maybe_translate(summary.get("overview", ""), active_lang))
+            st.write(summary.get("overview", ""))
 
             c1, c2 = st.columns(2)
             with c1:
                 st.markdown("**Main Themes**")
                 for t in summary.get("main_themes", []):
-                    st.markdown(f"- {_maybe_translate(t, active_lang)}")
+                    st.markdown(f"- {t}")
             with c2:
                 st.markdown("**Policy Proposals**")
                 for p in summary.get("policy_proposals", []):
-                    st.markdown(f"- {_maybe_translate(p, active_lang)}")
+                    st.markdown(f"- {p}")
 
             if summary.get("claims_and_quotes"):
                 st.markdown("### Key Claims & Quotes")
                 for item in summary["claims_and_quotes"]:
-                    st.markdown(f"- `{item['kind']}` **{_maybe_translate(item['claim'], active_lang)}**")
+                    st.markdown(f"- `{item['kind']}` **{item['claim']}**")
                     if item.get("quote"):
                         st.caption(f"Quote: “{item['quote']}”")
                     if item.get("verification_context"):
-                        ctx = _maybe_translate(item["verification_context"], active_lang)
+                        ctx = item["verification_context"]
                         url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
                         st.markdown(f"  - Context: {ctx}{url}")
 
             if summary.get("omissions_and_caveats"):
                 st.markdown("**Omissions & Caveats**")
                 for o in summary["omissions_and_caveats"]:
-                    st.markdown(f"- {_maybe_translate(o, active_lang)}")
+                    st.markdown(f"- {o}")
 
             _render_sources(summary.get("sources", []))
         except ValidationError as exc:
@@ -324,20 +380,20 @@ with tab_views:
             )
             with st.spinner("Gathering grounded statements and records..."):
                 res = run_async(service.current_event_views(q))
-            views = res["views"]
+            views = _translate_payload(res["views"], active_lang)
             st.caption(res.get("notice", ""))
             st.markdown(f"### {views['politician']} on {views['topic']}")
-            st.write(_maybe_translate(views.get("summary", ""), active_lang))
-            _render_attributed_items("Dated Positions & Quotes", views.get("dated_positions", []), active_lang)
+            st.write(views.get("summary", ""))
+            _render_attributed_items("Dated Positions & Quotes", views.get("dated_positions", []))
             if views.get("stance_shifts_or_nuance"):
                 st.markdown("**Stance Shifts & Nuance**")
                 for s in views["stance_shifts_or_nuance"]:
-                    st.markdown(f"- {_maybe_translate(s, active_lang)}")
-            _render_attributed_items("Related Legislative / Official Actions", views.get("related_actions", []), active_lang)
+                    st.markdown(f"- {s}")
+            _render_attributed_items("Related Legislative / Official Actions", views.get("related_actions", []))
             if views.get("missing_evidence"):
                 st.markdown("**Missing Evidence**")
                 for m in views["missing_evidence"]:
-                    st.markdown(f"- {_maybe_translate(m, active_lang)}")
+                    st.markdown(f"- {m}")
             _render_sources(views.get("sources", []))
             _render_official_records(res.get("records", []))
         except (ValidationError, ValueError) as exc:
@@ -399,14 +455,14 @@ with tab_compare:
             with st.spinner("Researching candidates concurrently and synthesizing comparison..."):
                 res = run_async(service.compare_politicians(req))
 
-            comp = res.get("comparison")
+            comp = _translate_payload(res.get("comparison"), active_lang)
             if comp:
                 st.markdown("### Side-by-Side Comparison")
-                st.write(_maybe_translate(comp.get("overview", ""), active_lang))
+                st.write(comp.get("overview", ""))
                 if comp.get("shared_positions"):
                     st.markdown("**Shared Positions**")
                     for sp in comp["shared_positions"]:
-                        st.markdown(f"- {_maybe_translate(sp, active_lang)}")
+                        st.markdown(f"- {sp}")
 
                 for row in comp.get("issue_comparisons", []):
                     with st.expander(f"Issue: {row['issue']}", expanded=True):
@@ -414,17 +470,17 @@ with tab_compare:
                         for pcol, pos in zip(p_cols, row.get("positions", [])):
                             with pcol:
                                 st.markdown(f"**{pos['politician']}**")
-                                st.write(_maybe_translate(pos["position"], active_lang))
+                                st.write(pos["position"])
                                 for u in pos.get("source_urls", []):
                                     st.markdown(f"[source]({u})")
-                        st.markdown(f"**Key differences:** {_maybe_translate(row.get('key_differences', ''), active_lang)}")
+                        st.markdown(f"**Key differences:** {row.get('key_differences', '')}")
                         if row.get("evidence_gaps"):
-                            st.caption(f"Evidence gaps: {_maybe_translate(row['evidence_gaps'], active_lang)}")
+                            st.caption(f"Evidence gaps: {row['evidence_gaps']}")
 
                 if comp.get("record_contrasts"):
                     st.markdown("**Record Contrasts**")
                     for rc in comp["record_contrasts"]:
-                        st.markdown(f"- {_maybe_translate(rc, active_lang)}")
+                        st.markdown(f"- {rc}")
                 st.caption(comp.get("methodology_note", ""))
 
             st.markdown("### Individual Grounded Profiles")
