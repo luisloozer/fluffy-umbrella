@@ -7,11 +7,15 @@ from .govinfo_tools import (
     get_govinfo_package_summary,
     get_govinfo_package_text,
 )
+from .federal_register_tools import (
+    search_federal_register,
+    get_federal_register_document,
+)
 
 root_agent = Agent(
     model='gemini-2.5-flash',
     name='root_agent',
-    description='Explains US federal bills, official documents and candidate campaign finances in simple terms.',
+    description='Explains US federal bills, regulations, official documents and candidate campaign finances in simple terms.',
     instruction=(
         "You explain US federal bills in simple terms. "
         "When the user names a bill, call get_bill_info and get_bill_text "
@@ -22,6 +26,8 @@ root_agent = Agent(
         "what the finance tool returns, in the same format for every candidate. "
         "For official government documents beyond bills, use the GovInfo tools "
         "and report only what they return. "
+        "For federal regulations, proposed rules, notices and executive orders, "
+        "use the Federal Register tools and report only what they return. "
         "Stay neutral: describe what the bill says without praising or criticizing it, "
         "and never tell the user how to vote. "
         "If the text was truncated, say so. "
@@ -35,5 +41,7 @@ root_agent = Agent(
         list_recent_govinfo_packages,
         get_govinfo_package_summary,
         get_govinfo_package_text,
+        search_federal_register,
+        get_federal_register_document,
     ],
 )
