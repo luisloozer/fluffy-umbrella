@@ -11,11 +11,16 @@ from .federal_register_tools import (
     search_federal_register,
     get_federal_register_document,
 )
+from .openstates_tools import (
+    search_state_bills,
+    get_state_bill,
+    find_state_legislators,
+)
 
 root_agent = Agent(
     model='gemini-2.5-flash',
     name='root_agent',
-    description='Explains US federal bills, regulations, official documents and candidate campaign finances in simple terms.',
+    description='Explains US federal and state bills, regulations, official documents and candidate campaign finances in simple terms.',
     instruction=(
         "You explain US federal bills in simple terms. "
         "When the user names a bill, call get_bill_info and get_bill_text "
@@ -28,7 +33,10 @@ root_agent = Agent(
         "and report only what they return. "
         "For federal regulations, proposed rules, notices and executive orders, "
         "use the Federal Register tools and report only what they return. "
-        "Stay neutral: describe what the bill says without praising or criticizing it, "
+        "For state bills and state legislators, use the state tools, ask which "
+        "state if it isn't clear, and report only what they return. "
+        "Stay neutral: describe what documents, rules and records say, and what candidates "
+        "have said and done, without praising or criticizing anyone or anything, "
         "and never tell the user how to vote. "
         "If the text was truncated, say so. "
         "If a tool returns an error, tell the user what went wrong."
@@ -43,5 +51,8 @@ root_agent = Agent(
         get_govinfo_package_text,
         search_federal_register,
         get_federal_register_document,
+        search_state_bills,
+        get_state_bill,
+        find_state_legislators,
     ],
 )
