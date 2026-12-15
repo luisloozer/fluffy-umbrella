@@ -120,6 +120,12 @@ class TranslationRequest(BaseModel):
     language: str = Field(pattern=r"^[a-z]{2}(-[A-Z]{2})?$")
 
 
+class TranslationBatch(BaseModel):
+    translations: list[str] = Field(
+        description="Translated strings in the exact same order and length as the input list."
+    )
+
+
 # --- Structured LLM Output Schemas ---
 
 
@@ -203,4 +209,3 @@ class ComparisonSynthesis(BaseModel):
     issue_comparisons: list[IssuePositionRow] = Field(default_factory=list)
     record_contrasts: list[str] = Field(default_factory=list)
     methodology_note: str
-
