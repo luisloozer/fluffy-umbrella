@@ -134,7 +134,15 @@ class CivicService:
             raise RuntimeError("CivicService.startup() has not been called.")
         return self.http
 
+    def _translate_provider(self) -> str | None:
+        if os.getenv("GOOGLE_CLOUD_PROJECT"):
+            return "cloud_translate"
+        if self.engine is not None:
+            return "gemini"
+        return None
+
     def health(self) -> dict[str, Any]:
+        provider = self._translate_provider()
         return {
             "status": "ok",
             "gemini_configured": self.engine is not None,
@@ -142,7 +150,8 @@ class CivicService:
             "fec_configured": bool(os.getenv("FEC_API_KEY")),
             "congress_configured": bool(os.getenv("CONGRESS_API_KEY")),
             "openstates_configured": bool(os.getenv("OPENSTATES_API_KEY")),
-            "translate_configured": bool(os.getenv("GOOGLE_CLOUD_PROJECT")),
+            "translate_configured": provider is not None,
+            "translate_provider": provider,
             "cache": self.cache.stats(),
         }
 
@@ -289,37 +298,90 @@ class CivicService:
     async def ballot_lookup(self, q: BallotQuery) -> dict[str, Any]:
         return await fetch_ballot(self._require_http(), self.cache, q.address, q.election_id)
 
-    async def translate_text(self, q: TranslationRequest) -> dict[str, Any]:
-        project = os.getenv("GOOGLE_CLOUD_PROJECT")
-        if not project:
-            raise ServiceError(503, "Translation not configured")
+    async def _cloud_translate_batch(self, project: str, texts: list[str], language: str) -> list[str]:
+        from google.cloud import translate_v3
 
-        cache_key = f"{q.language}|{q.text}"
+        assert self.translate_lock is not None
+        async with self.translate_lock:
+            if self.translate_client is None:
+                self.translate_client = translate_v3.TranslationServiceAsyncClient()
+            client = self.translate_client
 
-        async def _compute() -> dict[str, Any]:
-            from google.cloud import translate_v3
-
-            assert self.translate_lock is not None
-            async with self.translate_lock:
-                if self.translate_client is None:
-                    self.translate_client = translate_v3.TranslationServiceAsyncClient()
-                client = self.translate_client
-
-            try:
-                resp = await client.translate_text(
-                    request={
-                        "parent": f"projects/{project}/locations/global",
-                        "contents": [q.text],
-                        "mime_type": "text/plain",
-                        "target_language_code": q.language,
-                        "source_language_code": "en",
-                    }
-                )
-                return {"text": resp.translations[0].translated_text}
-            except Exception as exc:
-                raise ServiceError(503, "Translation unavailable") from exc
-
-        data, cached = await self.cache.get_or_compute(
-            "translate:v1", cache_key, TRANSLATE_TTL, _compute
+        resp = await client.translate_text(
+            request={
+                "parent": f"projects/{project}/locations/global",
+                "contents": texts,
+                "mime_type": "text/plain",
+                "target_language_code": language,
+                "source_language_code": "en",
+            }
         )
-        return {**data, "cached": cached}
+        return [t.translated_text for t in resp.translations]
+
+    async def translate_batch(self, texts: list[str], language: str) -> dict[str, Any]:
+        if not texts:
+            return {"translations": [], "provider": self._translate_provider(), "cached": True}
+
+        project = os.getenv("GOOGLE_CLOUD_PROJECT")
+        if not project and self.engine is None:
+            raise ServiceError(
+                503, "Translation not configured. Set GOOGLE_API_KEY or GOOGLE_CLOUD_PROJECT."
+            )
+
+        # Deduplicate while preserving order and check cache per string first.
+        unique_texts = list(dict.fromkeys(t for t in texts if t.strip()))
+        resolved: dict[str, str] = {}
+        missing: list[str] = []
+        for item in unique_texts:
+            hit = await self.cache.get("translate:v1", f"{language}|{item}")
+            if hit is not None and "text" in hit:
+                resolved[item] = hit["text"]
+            else:
+                missing.append(item)
+
+        provider = self._translate_provider()
+        if missing:
+            translated_missing: list[str] | None = None
+            if project:
+                try:
+                    translated_missing = await self._cloud_translate_batch(
+                        project, missing, language
+                    )
+                    provider = "cloud_translate"
+                except Exception:
+                    translated_missing = None
+
+            if translated_missing is None:
+                if self.engine is None:
+                    raise ServiceError(503, "Translation unavailable")
+                try:
+                    # Chunk into <=40 strings per call to stay well within structured output limits.
+                    translated_missing = []
+                    for i in range(0, len(missing), 40):
+                        chunk = missing[i : i + 40]
+                        translated_missing.extend(
+                            await self.engine.translate_batch(chunk, language)
+                        )
+                    provider = "gemini"
+                except Exception as exc:
+                    raise ServiceError(503, "Translation unavailable") from exc
+
+            for src_text, dst_text in zip(missing, translated_missing):
+                resolved[src_text] = dst_text
+                await self.cache.set(
+                    "translate:v1", f"{language}|{src_text}", {"text": dst_text}, TRANSLATE_TTL
+                )
+
+        return {
+            "translations": [resolved.get(t, t) if t.strip() else t for t in texts],
+            "provider": provider,
+            "cached": len(missing) == 0,
+        }
+
+    async def translate_text(self, q: TranslationRequest) -> dict[str, Any]:
+        res = await self.translate_batch([q.text], q.language)
+        return {
+            "text": res["translations"][0],
+            "provider": res["provider"],
+            "cached": res["cached"],
+        }
