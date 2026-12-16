@@ -9,9 +9,15 @@ from retrieval import STATE_FIPS
 from schemas import (
     BallotQuery,
     CandidateQuery,
+    ChatTurn,
+    CivicAssistantRequest,
     ComparisonRequest,
     CurrentEventViewsQuery,
+    FederalBillQuery,
+    FederalRegisterQuery,
+    GovInfoQuery,
     SpeechSummarizeRequest,
+    StateBillsQuery,
 )
 from service import AsyncLoopRunner, CivicService, ServiceError
 
@@ -168,18 +174,19 @@ def _render_candidate_report(data: dict[str, Any], lang: str = "en") -> None:
 status = service.health()
 with st.sidebar:
     st.title("CivicBrief")
-    st.caption("Non-partisan speech, current-event, comparison & ballot research.")
+    st.caption("Non-partisan speech, current-event, comparison, ballot & legislative research.")
     st.markdown("**Configured Services**")
     trans_label = (
         f"✅ ({status['translate_provider']})"
         if status["translate_configured"]
-        else "❌ Missing `GOOGLE_API_KEY`"
+        else "❌ Missing translation credentials"
     )
     st.markdown(
-        f"- Gemini AI: {'✅' if status['gemini_configured'] else '❌ Missing `GOOGLE_API_KEY`'}\n"
+        f"- Gemini AI (`{status['model']}`): {'✅' if status['gemini_configured'] else '❌ Missing `GOOGLE_API_KEY`'}\n"
         f"- Ballot Lookup: {'✅' if status['civic_api_configured'] else '❌ Missing `CIVIC_API_KEY`'}\n"
         f"- FEC / Congress / OpenStates: "
         f"{'✅' if (status['fec_configured'] or status['congress_configured'] or status['openstates_configured']) else '⚠️ Optional keys unset'}\n"
+        f"- GovInfo: {'✅' if status['govinfo_configured'] else '⚠️ Optional `GOVINFO_API_KEY` unset'}\n"
         f"- Translation: {trans_label}"
     )
 
@@ -188,9 +195,14 @@ with st.sidebar:
         "Report Language",
         options=list(lang_options.keys()),
         disabled=not status["translate_configured"],
-        help="Uses GOOGLE_API_KEY (Gemini) by default, or Cloud Translation if GOOGLE_CLOUD_PROJECT is set.",
+        help="Uses GOOGLE_API_KEY (Gemini + political glossary) by default, Cloud Translation if GOOGLE_CLOUD_PROJECT is set, or LibreTranslate as local fallback.",
     )
     active_lang = lang_options[selected_lang_label] if status["translate_configured"] else "en"
+    if active_lang != "en":
+        st.caption(
+            "Automatic translations may contain errors. For voting dates, deadlines, and rules, "
+            "always check official translated materials from your state election office."
+        )
 
     st.divider()
     st.caption(
@@ -201,11 +213,19 @@ with st.sidebar:
 st.session_state.setdefault("compare_pool", [])
 st.session_state.setdefault("ballot_result", None)
 st.session_state.setdefault("ballot_research_result", None)
+st.session_state.setdefault("civic_chat_history", [])
 
 st.title("🏛️ CivicBrief")
-tab_ballot, tab_speech, tab_views, tab_compare = st.tabs(
-    ["🗳️ My Ballot", "🎙️ Speech Summarizer", "📰 Current Event Views", "⚖️ Compare Politicians"]
+tab_ballot, tab_speech, tab_views, tab_compare, tab_records = st.tabs(
+    [
+        "🗳️ My Ballot",
+        "🎙️ Speech Summarizer",
+        "📰 Current Event Views",
+        "⚖️ Compare Politicians",
+        "📜 Bills, Rules & Records",
+    ]
 )
+
 
 def _render_person_action_row(
     name: str,
@@ -622,3 +642,159 @@ with tab_compare:
             st.warning(str(exc))
         except ServiceError as exc:
             st.error(exc.detail)
+
+
+# --- Tab 5: Bills, Rules & Official Records (Adapted Assistant + Direct Tools) ---
+with tab_records:
+    st.subheader("Federal & State Bills, Regulations, GovInfo & FEC Finances")
+    st.caption(
+        "Ask questions in plain language using live official APIs (Congress.gov, Open States, "
+        "Federal Register, GovInfo, FEC) with neutral-glossary translation, or run direct lookups."
+    )
+
+    records_mode = st.radio(
+        "Mode",
+        ["💬 Ask Civic Records Assistant", "🔎 Direct Official Lookups"],
+        horizontal=True,
+    )
+
+    if records_mode == "💬 Ask Civic Records Assistant":
+        hdr_col, clr_col = st.columns([4, 1])
+        hdr_col.caption(
+            "Examples: *Explain 119th Congress H.R. 1 in simple terms*, "
+            "*Search California bills on data privacy*, "
+            "*Find recent Federal Register rules on student loans*, "
+            "*Show campaign finances for Warren*."
+        )
+        if clr_col.button("Clear Chat"):
+            st.session_state["civic_chat_history"] = []
+            st.rerun()
+
+        for msg in st.session_state["civic_chat_history"]:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+                if msg.get("tools_used"):
+                    st.caption(f"Tools used: {', '.join(dict.fromkeys(msg['tools_used']))}")
+
+        user_question = st.chat_input("Ask about a US federal/state bill, rule, GovInfo document, or FEC finances...")
+        if user_question:
+            st.session_state["civic_chat_history"].append({"role": "user", "content": user_question})
+            with st.chat_message("user"):
+                st.markdown(user_question)
+
+            history_turns = [
+                ChatTurn(role=m["role"], content=m["content"])
+                for m in st.session_state["civic_chat_history"][:-1][-10:]
+            ]
+            try:
+                req = CivicAssistantRequest(
+                    question=user_question,
+                    history=history_turns,
+                    target_language=active_lang if active_lang != "en" else None,
+                )
+                with st.chat_message("assistant"):
+                    with st.spinner("Checking official records..."):
+                        res = run_async(service.ask_civic_assistant(req))
+                    st.markdown(res["answer"])
+                    if res.get("tools_used"):
+                        st.caption(f"Tools used: {', '.join(dict.fromkeys(res['tools_used']))}")
+                st.session_state["civic_chat_history"].append(
+                    {
+                        "role": "assistant",
+                        "content": res["answer"],
+                        "tools_used": res.get("tools_used", []),
+                    }
+                )
+            except (ValidationError, ValueError) as exc:
+                st.warning(str(exc))
+            except ServiceError as exc:
+                st.error(exc.detail)
+    else:
+        lookup_type = st.selectbox(
+            "Official Registry",
+            [
+                "Federal Bill (Congress.gov)",
+                "State Bills & Legislators (Open States)",
+                "Federal Regulations & Executive Orders (Federal Register)",
+                "Recent Official Documents (GovInfo)",
+                "Campaign Finance Totals (FEC)",
+            ],
+        )
+
+        if lookup_type == "Federal Bill (Congress.gov)":
+            with st.form("fed_bill_form"):
+                fc1, fc2, fc3 = st.columns(3)
+                congress_num = fc1.number_input("Congress", min_value=93, max_value=200, value=119)
+                bill_type = fc2.selectbox("Bill Type", ["hr", "s", "hjres", "sjres", "hconres", "sconres", "hres", "sres"])
+                bill_num = fc3.number_input("Bill Number", min_value=1, value=1)
+                include_text = st.checkbox("Fetch bill text excerpt", value=True)
+                submitted = st.form_submit_button("Look Up Federal Bill", type="primary")
+            if submitted:
+                res = run_async(
+                    service.lookup_federal_bill(
+                        FederalBillQuery(
+                            congress=int(congress_num),
+                            bill_type=bill_type,
+                            number=int(bill_num),
+                            include_text=include_text,
+                        )
+                    )
+                )
+                st.json(res)
+
+        elif lookup_type == "State Bills & Legislators (Open States)":
+            with st.form("state_bill_form"):
+                sc1, sc2 = st.columns([1, 3])
+                st_code = sc1.selectbox("State", sorted(STATE_FIPS.keys()))
+                st_query = sc2.text_input("Bill Search Query (or leave blank for legislators)", placeholder="data privacy")
+                leg_name = st.text_input("Optional Legislator Name Filter", placeholder="Leave blank for bill search")
+                submitted = st.form_submit_button("Search State Records", type="primary")
+            if submitted:
+                if leg_name.strip() or not st_query.strip():
+                    res = run_async(service.lookup_state_legislators(st_code, leg_name.strip()))
+                    st.json(res)
+                else:
+                    res = run_async(
+                        service.search_state_legislation(
+                            StateBillsQuery(state=st_code, query=st_query.strip(), limit=10)
+                        )
+                    )
+                    st.json(res)
+
+        elif lookup_type == "Federal Regulations & Executive Orders (Federal Register)":
+            with st.form("fr_form"):
+                fr1, fr2, fr3 = st.columns([3, 1, 1])
+                fr_term = fr1.text_input("Search Term", placeholder="student loans")
+                fr_type = fr2.selectbox("Type", ["", "RULE", "PRORULE", "NOTICE", "PRESDOCU"])
+                fr_limit = fr3.number_input("Limit", min_value=1, max_value=20, value=5)
+                submitted = st.form_submit_button("Search Federal Register", type="primary")
+            if submitted and fr_term.strip():
+                res = run_async(
+                    service.search_regulations(
+                        FederalRegisterQuery(term=fr_term.strip(), document_type=fr_type, limit=int(fr_limit))
+                    )
+                )
+                st.json(res)
+
+        elif lookup_type == "Recent Official Documents (GovInfo)":
+            with st.form("govinfo_form"):
+                gi1, gi2, gi3 = st.columns(3)
+                collection = gi1.selectbox("Collection", ["BILLS", "CREC", "FR", "PLAW", "CFR"])
+                days = gi2.number_input("Days Back", min_value=1, max_value=365, value=7)
+                limit = gi3.number_input("Limit", min_value=1, max_value=50, value=10)
+                submitted = st.form_submit_button("List GovInfo Packages", type="primary")
+            if submitted:
+                res = run_async(
+                    service.list_govinfo(
+                        GovInfoQuery(collection=collection, days=int(days), limit=int(limit))
+                    )
+                )
+                st.json(res)
+
+        else:
+            with st.form("fec_finances_form"):
+                cand_name = st.text_input("Candidate Name", placeholder="Warren")
+                submitted = st.form_submit_button("Look Up FEC Campaign Finances", type="primary")
+            if submitted and cand_name.strip():
+                res = run_async(service.lookup_fec_finances(cand_name.strip()))
+                st.json(res)
