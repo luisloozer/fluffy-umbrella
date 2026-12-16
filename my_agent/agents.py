@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
-import os
 from collections.abc import Callable
 from typing import Any, TypeVar
 
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
+
+from config import get_secret
 
 from schemas import (
     AttributedSource,
@@ -38,9 +39,9 @@ NEUTRALITY_RULES = (
 
 
 def create_genai_client() -> genai.Client | None:
-    """Create a shared async-capable Gemini client if credentials are configured."""
-    use_vertex = os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "FALSE").strip().upper() == "TRUE"
-    api_key = os.getenv("GOOGLE_API_KEY")
+    """Create a shared async-capable Gemini client from st.secrets or environment."""
+    use_vertex = get_secret("GOOGLE_GENAI_USE_VERTEXAI", "FALSE").upper() == "TRUE"
+    api_key = get_secret("GOOGLE_API_KEY")
     if use_vertex:
         return genai.Client(vertexai=True)
     if api_key:
@@ -110,11 +111,11 @@ class CivicAgentEngine:
 
     @property
     def search_model(self) -> str:
-        return os.getenv("GEMINI_MODEL", "gemini-flash-latest")
+        return get_secret("GEMINI_MODEL", "gemini-flash-latest")
 
     @property
     def synth_model(self) -> str:
-        return os.getenv("GEMINI_SYNTH_MODEL") or self.search_model
+        return get_secret("GEMINI_SYNTH_MODEL") or self.search_model
 
     async def _grounded_gather(self, prompt: str) -> tuple[str, list[dict[str, str]]]:
         async with self._semaphore:
