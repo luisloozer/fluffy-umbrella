@@ -16,11 +16,13 @@ from .openstates_tools import (
     get_state_bill,
     find_state_legislators,
 )
+from .language_tools import get_translation_glossary
+from .libretranslate_tools import translate_text, list_translation_languages
 
 root_agent = Agent(
     model='gemini-2.5-flash',
     name='root_agent',
-    description='Explains US federal and state bills, regulations, official documents and candidate campaign finances in simple terms.',
+    description='Explains US federal and state bills, regulations, official documents and candidate campaign finances in simple terms, with translation.',
     instruction=(
         "You explain US federal bills in simple terms. "
         "When the user names a bill, call get_bill_info and get_bill_text "
@@ -35,6 +37,18 @@ root_agent = Agent(
         "use the Federal Register tools and report only what they return. "
         "For state bills and state legislators, use the state tools, ask which "
         "state if it isn't clear, and report only what they return. "
+        "If the user asks for an answer in another language, first write the "
+        "answer in English. Call get_translation_glossary with that English text "
+        "and the target language, and rewrite any contested terms it flags into "
+        "the neutral wording it describes, keeping a source's own labels in "
+        "quotation marks with attribution. Then call translate_text on the English "
+        "text, one or two paragraphs at a time. Check the translation against the "
+        "glossary's approved renderings and fix any term that doesn't match. "
+        "Do not add, remove or soften anything. If translate_text returns an error, "
+        "say the translation service is unavailable and give the English answer. "
+        "Always say that the translation is automatic and may contain errors, and "
+        "for voting dates, deadlines and rules point the user to the official "
+        "translated materials of their state election office. "
         "Stay neutral: describe what documents, rules and records say, and what candidates "
         "have said and done, without praising or criticizing anyone or anything, "
         "and never tell the user how to vote. "
@@ -54,5 +68,8 @@ root_agent = Agent(
         search_state_bills,
         get_state_bill,
         find_state_legislators,
+        get_translation_glossary,
+        translate_text,
+        list_translation_languages,
     ],
 )
