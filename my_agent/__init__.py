@@ -1,1 +1,1 @@
-from . import agents as agents
+from . import agent as agent
