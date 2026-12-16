@@ -10,24 +10,66 @@ from typing import Any, TypeVar
 
 import httpx
 
-from agents import CivicAgentEngine, create_genai_client
-from cache import CacheStore
-from config import get_secret, sync_streamlit_secrets
-from retrieval import (
-    fetch_ballot,
-    fetch_civic_elections,
-    fetch_official_records,
-    fetch_speech_text,
-    fetch_state_cities,
-)
-from schemas import (
-    BallotQuery,
-    CandidateQuery,
-    ComparisonRequest,
-    CurrentEventViewsQuery,
-    SpeechSummarizeRequest,
-    TranslationRequest,
-)
+if __package__:
+    from .agents import CivicAgentEngine, create_genai_client
+    from .cache import CacheStore
+    from .config import get_secret, sync_streamlit_secrets
+    from .congress_tools import get_bill_info, get_bill_text
+    from .fec_tools import get_candidate_finances, search_candidates
+    from .federal_register_tools import search_federal_register
+    from .govinfo_tools import list_recent_govinfo_packages
+    from .libretranslate_tools import translate_text as libre_translate_text
+    from .openstates_tools import find_state_legislators, search_state_bills
+    from .retrieval import (
+        fetch_ballot,
+        fetch_civic_elections,
+        fetch_official_records,
+        fetch_speech_text,
+        fetch_state_cities,
+    )
+    from .schemas import (
+        BallotQuery,
+        CandidateQuery,
+        CivicAssistantRequest,
+        ComparisonRequest,
+        CurrentEventViewsQuery,
+        FederalBillQuery,
+        FederalRegisterQuery,
+        GovInfoQuery,
+        SpeechSummarizeRequest,
+        StateBillsQuery,
+        TranslationRequest,
+    )
+else:
+    from agents import CivicAgentEngine, create_genai_client
+    from cache import CacheStore
+    from config import get_secret, sync_streamlit_secrets
+    from congress_tools import get_bill_info, get_bill_text
+    from fec_tools import get_candidate_finances, search_candidates
+    from federal_register_tools import search_federal_register
+    from govinfo_tools import list_recent_govinfo_packages
+    from libretranslate_tools import translate_text as libre_translate_text
+    from openstates_tools import find_state_legislators, search_state_bills
+    from retrieval import (
+        fetch_ballot,
+        fetch_civic_elections,
+        fetch_official_records,
+        fetch_speech_text,
+        fetch_state_cities,
+    )
+    from schemas import (
+        BallotQuery,
+        CandidateQuery,
+        CivicAssistantRequest,
+        ComparisonRequest,
+        CurrentEventViewsQuery,
+        FederalBillQuery,
+        FederalRegisterQuery,
+        GovInfoQuery,
+        SpeechSummarizeRequest,
+        StateBillsQuery,
+        TranslationRequest,
+    )
 
 T = TypeVar("T")
 
@@ -87,7 +129,7 @@ class AsyncLoopRunner:
 
 
 class CivicService:
-    """Shared async service orchestrating caching, retrieval, Gemini grounding, and translation."""
+    """Shared async service orchestrating caching, retrieval, Gemini grounding, tools, and translation."""
 
     def __init__(self, db_path: Path | None = None) -> None:
         sync_streamlit_secrets()
@@ -130,17 +172,22 @@ class CivicService:
             return "cloud_translate"
         if self.engine is not None:
             return "gemini"
+        if get_secret("LIBRETRANSLATE_URL"):
+            return "libretranslate"
         return None
 
     def health(self) -> dict[str, Any]:
         provider = self._translate_provider()
         return {
             "status": "ok",
+            "model": get_secret("GEMINI_MODEL", "gemini-flash-latest"),
             "gemini_configured": self.engine is not None,
             "civic_api_configured": bool(get_secret("CIVIC_API_KEY")),
             "fec_configured": bool(get_secret("FEC_API_KEY")),
             "congress_configured": bool(get_secret("CONGRESS_API_KEY")),
             "openstates_configured": bool(get_secret("OPENSTATES_API_KEY")),
+            "govinfo_configured": bool(get_secret("GOVINFO_API_KEY")),
+            "libretranslate_configured": bool(get_secret("LIBRETRANSLATE_URL")),
             "translate_configured": provider is not None,
             "translate_provider": provider,
             "cache": self.cache.stats(),
@@ -302,6 +349,131 @@ class CivicService:
             election_id=q.election_id,
         )
 
+    # --- Adapted Legislative / Official Records & Assistant Methods ---
+
+    async def ask_civic_assistant(self, q: CivicAssistantRequest) -> dict[str, Any]:
+        if self.engine is None:
+            raise ServiceError(503, "Gemini API credentials not configured.")
+        try:
+            res = await self.engine.ask_civic_question(
+                q.question,
+                history=q.history,
+                target_language=q.target_language,
+            )
+            return {**res, "cached": False}
+        except Exception as exc:
+            raise ServiceError(502, "Civic assistant failed to answer the question.") from exc
+
+    async def lookup_federal_bill(self, q: FederalBillQuery) -> dict[str, Any]:
+        cache_key = q.model_dump_json()
+
+        async def _compute() -> dict[str, Any]:
+            info = await asyncio.to_thread(get_bill_info, q.congress, q.bill_type, q.number)
+            text_res = (
+                await asyncio.to_thread(get_bill_text, q.congress, q.bill_type, q.number)
+                if q.include_text and info.get("status") == "success"
+                else None
+            )
+            return {"info": info, "text": text_res}
+
+        data, cached = await self.cache.get_or_compute(
+            "records:fed_bill",
+            cache_key,
+            self.default_ttl,
+            _compute,
+            should_cache=lambda v: v.get("info", {}).get("status") == "success",
+        )
+        return {**data, "cached": cached}
+
+    async def search_regulations(self, q: FederalRegisterQuery) -> dict[str, Any]:
+        cache_key = q.model_dump_json()
+
+        async def _compute() -> dict[str, Any]:
+            return await asyncio.to_thread(
+                search_federal_register, q.term, q.document_type, q.limit
+            )
+
+        data, cached = await self.cache.get_or_compute(
+            "records:fed_register",
+            cache_key,
+            self.default_ttl,
+            _compute,
+            should_cache=lambda v: v.get("status") == "success",
+        )
+        return {**data, "cached": cached}
+
+    async def list_govinfo(self, q: GovInfoQuery) -> dict[str, Any]:
+        cache_key = q.model_dump_json()
+
+        async def _compute() -> dict[str, Any]:
+            return await asyncio.to_thread(
+                list_recent_govinfo_packages, q.collection, q.days, q.limit
+            )
+
+        data, cached = await self.cache.get_or_compute(
+            "records:govinfo",
+            cache_key,
+            self.default_ttl,
+            _compute,
+            should_cache=lambda v: v.get("status") == "success",
+        )
+        return {**data, "cached": cached}
+
+    async def search_state_legislation(self, q: StateBillsQuery) -> dict[str, Any]:
+        cache_key = q.model_dump_json()
+
+        async def _compute() -> dict[str, Any]:
+            return await asyncio.to_thread(search_state_bills, q.state, q.query, q.limit)
+
+        data, cached = await self.cache.get_or_compute(
+            "records:state_bills",
+            cache_key,
+            self.default_ttl,
+            _compute,
+            should_cache=lambda v: v.get("status") == "success",
+        )
+        return {**data, "cached": cached}
+
+    async def lookup_state_legislators(self, state: str, name: str = "") -> dict[str, Any]:
+        cache_key = f"{state.upper()}|{name.casefold().strip()}"
+
+        async def _compute() -> dict[str, Any]:
+            return await asyncio.to_thread(find_state_legislators, state, name)
+
+        data, cached = await self.cache.get_or_compute(
+            "records:state_legislators",
+            cache_key,
+            self.default_ttl,
+            _compute,
+            should_cache=lambda v: v.get("status") == "success",
+        )
+        return {**data, "cached": cached}
+
+    async def lookup_fec_finances(self, name: str) -> dict[str, Any]:
+        cache_key = name.casefold().strip()
+
+        async def _compute() -> dict[str, Any]:
+            search_res = await asyncio.to_thread(search_candidates, name)
+            if search_res.get("status") != "success":
+                return {"search": search_res, "finances": []}
+            cands = search_res.get("candidates", [])[:5]
+            finance_tasks = [
+                asyncio.to_thread(get_candidate_finances, c["candidate_id"])
+                for c in cands
+                if c.get("candidate_id")
+            ]
+            finances = list(await asyncio.gather(*finance_tasks)) if finance_tasks else []
+            return {"search": search_res, "finances": finances}
+
+        data, cached = await self.cache.get_or_compute(
+            "records:fec_finances",
+            cache_key,
+            self.default_ttl,
+            _compute,
+            should_cache=lambda v: v.get("search", {}).get("status") == "success",
+        )
+        return {**data, "cached": cached}
+
     async def _cloud_translate_batch(self, project: str, texts: list[str], language: str) -> list[str]:
         from google.cloud import translate_v3
 
@@ -322,14 +494,26 @@ class CivicService:
         )
         return [t.translated_text for t in resp.translations]
 
+    async def _libretranslate_batch(self, texts: list[str], language: str) -> list[str]:
+        target = language.split("-")[0].lower()
+        results: list[str] = []
+        for text in texts:
+            res = await asyncio.to_thread(libre_translate_text, text, target, "en")
+            if res.get("status") != "success":
+                raise RuntimeError(res.get("message", "LibreTranslate failed"))
+            results.append(res["translation"])
+        return results
+
     async def translate_batch(self, texts: list[str], language: str) -> dict[str, Any]:
         if not texts:
             return {"translations": [], "provider": self._translate_provider(), "cached": True}
 
         project = get_secret("GOOGLE_CLOUD_PROJECT")
-        if not project and self.engine is None:
+        libre_url = get_secret("LIBRETRANSLATE_URL")
+        if not project and self.engine is None and not libre_url:
             raise ServiceError(
-                503, "Translation not configured. Set GOOGLE_API_KEY or GOOGLE_CLOUD_PROJECT."
+                503,
+                "Translation not configured. Set GOOGLE_API_KEY, GOOGLE_CLOUD_PROJECT, or LIBRETRANSLATE_URL.",
             )
 
         # Deduplicate while preserving order and check cache per string first.
@@ -355,9 +539,7 @@ class CivicService:
                 except Exception:
                     translated_missing = None
 
-            if translated_missing is None:
-                if self.engine is None:
-                    raise ServiceError(503, "Translation unavailable")
+            if translated_missing is None and self.engine is not None:
                 try:
                     # Chunk into <=40 strings per call to stay well within structured output limits.
                     translated_missing = []
@@ -367,8 +549,18 @@ class CivicService:
                             await self.engine.translate_batch(chunk, language)
                         )
                     provider = "gemini"
-                except Exception as exc:
-                    raise ServiceError(503, "Translation unavailable") from exc
+                except Exception:
+                    translated_missing = None
+
+            if translated_missing is None and libre_url:
+                try:
+                    translated_missing = await self._libretranslate_batch(missing, language)
+                    provider = "libretranslate"
+                except Exception:
+                    translated_missing = None
+
+            if translated_missing is None:
+                raise ServiceError(503, "Translation unavailable")
 
             for src_text, dst_text in zip(missing, translated_missing):
                 resolved[src_text] = dst_text
