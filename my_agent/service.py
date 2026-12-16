@@ -13,7 +13,13 @@ import httpx
 from agents import CivicAgentEngine, create_genai_client
 from cache import CacheStore
 from config import get_secret, sync_streamlit_secrets
-from retrieval import fetch_ballot, fetch_official_records, fetch_speech_text
+from retrieval import (
+    fetch_ballot,
+    fetch_civic_elections,
+    fetch_official_records,
+    fetch_speech_text,
+    fetch_state_cities,
+)
 from schemas import (
     BallotQuery,
     CandidateQuery,
@@ -280,8 +286,21 @@ class CivicService:
             response["right"] = results[1]
         return response
 
+    async def list_elections(self) -> dict[str, Any]:
+        return await fetch_civic_elections(self._require_http(), self.cache)
+
+    async def list_state_cities(self, state: str) -> list[str]:
+        return await fetch_state_cities(self._require_http(), self.cache, state)
+
     async def ballot_lookup(self, q: BallotQuery) -> dict[str, Any]:
-        return await fetch_ballot(self._require_http(), self.cache, q.address, q.election_id)
+        return await fetch_ballot(
+            self._require_http(),
+            self.cache,
+            address=q.address,
+            city=q.city,
+            state=q.state,
+            election_id=q.election_id,
+        )
 
     async def _cloud_translate_batch(self, project: str, texts: list[str], language: str) -> list[str]:
         from google.cloud import translate_v3
