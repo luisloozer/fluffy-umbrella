@@ -5,6 +5,7 @@ from typing import Any
 import streamlit as st
 from pydantic import ValidationError
 
+from retrieval import STATE_FIPS
 from schemas import (
     BallotQuery,
     CandidateQuery,
@@ -206,20 +207,113 @@ tab_ballot, tab_speech, tab_views, tab_compare = st.tabs(
     ["🗳️ My Ballot", "🎙️ Speech Summarizer", "📰 Current Event Views", "⚖️ Compare Politicians"]
 )
 
-# --- Tab 1: My Ballot ---
-with tab_ballot:
-    st.subheader("Find Politicians & Measures on Your Ballot")
-    st.caption("Addresses are hashed in RAM for short-term caching and never written to disk.")
-    with st.form("ballot_form"):
-        col1, col2 = st.columns([3, 1])
-        address = col1.text_input("Residential Street Address", placeholder="1600 Pennsylvania Ave NW, Washington, DC 20500")
-        election_id = col2.text_input("Election ID (optional)", placeholder="e.g. 2000")
-        ballot_submitted = st.form_submit_button("Look Up Ballot", type="primary")
+def _render_person_action_row(
+    name: str,
+    party: str | None,
+    subtitle: str | None,
+    url: str | None,
+    rq: dict[str, Any] | None,
+    key_prefix: str,
+) -> None:
+    c1, c2, c3 = st.columns([3, 1, 1])
+    party_str = f" ({party})" if party else ""
+    c1.markdown(f"**{name}**{party_str}")
+    if subtitle:
+        c1.caption(subtitle)
+    if url:
+        c1.markdown(f"[Official profile]({url})")
+    if rq and c2.button("Research", key=f"res_{key_prefix}"):
+        with st.spinner(f"Researching {name}..."):
+            st.session_state["ballot_research_result"] = run_async(
+                service.research_candidate(CandidateQuery(**rq))
+            )
+    if rq and c3.button("+ Compare", key=f"cmp_{key_prefix}"):
+        pool = st.session_state["compare_pool"]
+        if len(pool) >= 4:
+            st.warning("Comparison pool holds up to 4 politicians.")
+        elif not any(p["name"].casefold() == rq["name"].casefold() for p in pool):
+            idx = len(pool)
+            pool.append(rq)
+            st.session_state[f"cmp_name_{idx}"] = rq.get("name", "")
+            st.session_state[f"cmp_state_{idx}"] = rq.get("state", "")
+            st.session_state[f"cmp_office_{idx}"] = rq.get("office", "")
+            st.session_state[f"cmp_cycle_{idx}"] = str(rq["cycle"]) if rq.get("cycle") else ""
+            st.success(f"Added {rq['name']} to Compare tab.")
 
-    if ballot_submitted:
+
+# --- Tab 1: My Ballot & Representatives ---
+with tab_ballot:
+    st.subheader("Find Ballot Contests & Current Representatives")
+    st.caption(
+        "Combines Google Civic active ballots (when an election is live) with year-round "
+        "federal/state district lookup (Census Geocoder + Congress.gov + Open States + FEC)."
+    )
+
+    lookup_mode = st.radio(
+        "Lookup Method",
+        ["Filter by City & State", "By Street Address"],
+        horizontal=True,
+    )
+
+    elections_info = run_async(service.list_elections())
+    active_elections = elections_info.get("elections") or []
+    election_choices: dict[str, str | None] = {"Auto-detect active election": None}
+    for el in active_elections:
+        label = f"{el.get('name', 'Election')} ({el.get('electionDay', '')}) [ID {el.get('id')}]"
+        election_choices[label] = str(el.get("id"))
+
+    selected_address: str | None = None
+    selected_city: str | None = None
+    selected_state: str | None = None
+
+    if lookup_mode == "Filter by City & State":
+        state_codes = sorted(STATE_FIPS.keys())
+        c_st, c_filter = st.columns([1, 2])
+        selected_state = c_st.selectbox(
+            "State",
+            options=state_codes,
+            format_func=lambda code: f"{code} — {STATE_FIPS[code][1]}",
+        )
+        all_cities = run_async(service.list_state_cities(selected_state))
+        city_query = c_filter.text_input(
+            "Type letters your city contains to narrow options",
+            placeholder="e.g. aust, spring, oak...",
+        )
+        needle = city_query.strip().casefold()
+        filtered_cities = (
+            [c for c in all_cities if needle in c.casefold()] if needle else all_cities
+        )
+
+        if filtered_cities:
+            if len(filtered_cities) == 1:
+                st.success(f"Narrowed to 1 city: **{filtered_cities[0]}, {selected_state}**")
+            else:
+                st.caption(f"{len(filtered_cities)} matching cities in {selected_state}")
+            selected_city = st.selectbox("Matching Cities", options=filtered_cities)
+        else:
+            if all_cities and needle:
+                st.warning("No Census-listed city matched those letters; using your typed text instead.")
+            selected_city = city_query.strip() or None
+    else:
+        selected_address = st.text_input(
+            "Residential Street Address",
+            placeholder="1600 Pennsylvania Ave NW, Washington, DC 20500",
+        )
+
+    el_col1, el_col2 = st.columns([3, 1])
+    chosen_el_label = el_col1.selectbox("Google Civic Election (optional)", options=list(election_choices.keys()))
+    manual_eid = el_col2.text_input("Or Election ID", placeholder="e.g. 9000")
+    effective_eid = manual_eid.strip() or election_choices[chosen_el_label]
+
+    if st.button("Look Up Ballot & Representatives", type="primary"):
         try:
-            q = BallotQuery(address=address.strip(), election_id=election_id.strip() or None)
-            with st.spinner("Fetching ballot contests..."):
+            q = BallotQuery(
+                address=selected_address.strip() if selected_address else None,
+                city=selected_city.strip() if selected_city else None,
+                state=selected_state,
+                election_id=effective_eid,
+            )
+            with st.spinner("Looking up ballot contests and district representatives..."):
                 st.session_state["ballot_result"] = run_async(service.ballot_lookup(q))
                 st.session_state["ballot_research_result"] = None
         except ValidationError as exc:
@@ -229,6 +323,21 @@ with tab_ballot:
 
     ballot_data = st.session_state.get("ballot_result")
     if ballot_data:
+        loc = ballot_data.get("location_info") or {}
+        loc_parts = [
+            p
+            for p in (
+                loc.get("city"),
+                loc.get("county") and f"{loc['county']} County",
+                ballot_data.get("state"),
+                loc.get("congressional_district")
+                and f"Congressional District {loc['congressional_district']}",
+            )
+            if p
+        ]
+        if loc_parts:
+            st.caption(f"Resolved location ({loc.get('geocoder', 'lookup')}): " + " · ".join(loc_parts))
+
         election = ballot_data.get("election") or {}
         if election:
             st.markdown(f"### {election.get('name', 'Election')} ({election.get('electionDay', '')})")
@@ -236,37 +345,29 @@ with tab_ballot:
             f"{ballot_data.get('notice', '')} Official election office: {ballot_data.get('official_url')}"
         )
 
+        if ballot_data.get("civic_error"):
+            with st.expander("Google Civic API Diagnostic", expanded=False):
+                st.code(f"status={ballot_data.get('civic_status')} | {ballot_data['civic_error']}")
+                st.caption(
+                    "Google Civic `voterinfo` only returns contests shortly before an election "
+                    "and retired its year-round representatives endpoint in April 2025."
+                )
+
         contests = ballot_data.get("candidate_contests") or []
         if contests:
+            st.markdown("### Active Ballot Contests")
             for ci, contest in enumerate(contests):
                 district = f" — {contest['district']}" if contest.get("district") else ""
                 with st.expander(f"{contest.get('office', 'Contest')}{district}", expanded=True):
                     for ki, cand in enumerate(contest.get("candidates", [])):
-                        c1, c2, c3 = st.columns([3, 1, 1])
-                        party = f" ({cand['party']})" if cand.get("party") else ""
-                        c1.markdown(f"**{cand['name']}**{party}")
-                        if cand.get("candidate_url"):
-                            c1.caption(cand["candidate_url"])
-                        rq = cand.get("research_query")
-                        if rq and c2.button("Research", key=f"res_{ci}_{ki}"):
-                            with st.spinner(f"Researching {cand['name']}..."):
-                                st.session_state["ballot_research_result"] = run_async(
-                                    service.research_candidate(CandidateQuery(**rq))
-                                )
-                        if rq and c3.button("+ Compare", key=f"cmp_{ci}_{ki}"):
-                            pool = st.session_state["compare_pool"]
-                            if len(pool) >= 4:
-                                st.warning("Comparison pool holds up to 4 politicians.")
-                            elif not any(p["name"].casefold() == rq["name"].casefold() for p in pool):
-                                idx = len(pool)
-                                pool.append(rq)
-                                st.session_state[f"cmp_name_{idx}"] = rq.get("name", "")
-                                st.session_state[f"cmp_state_{idx}"] = rq.get("state", "")
-                                st.session_state[f"cmp_office_{idx}"] = rq.get("office", "")
-                                st.session_state[f"cmp_cycle_{idx}"] = (
-                                    str(rq["cycle"]) if rq.get("cycle") else ""
-                                )
-                                st.success(f"Added {rq['name']} to Compare tab.")
+                        _render_person_action_row(
+                            cand["name"],
+                            cand.get("party"),
+                            None,
+                            cand.get("candidate_url"),
+                            cand.get("research_query"),
+                            f"ballot_{ci}_{ki}",
+                        )
 
         referendums = ballot_data.get("referendums") or []
         if referendums:
@@ -283,6 +384,34 @@ with tab_ballot:
                         st.markdown(f"**Con:** {ref['con_statement']}")
                     if ref.get("url"):
                         st.markdown(f"[Official measure link]({ref['url']})")
+
+        reps = ballot_data.get("current_representatives") or []
+        if reps:
+            st.markdown("### Current Federal & State Representatives")
+            for ri, rep in enumerate(reps):
+                _render_person_action_row(
+                    rep["name"],
+                    rep.get("party"),
+                    f"{rep.get('office', '')} · Source: {rep.get('source', '')}",
+                    rep.get("url"),
+                    rep.get("research_query"),
+                    f"rep_{ri}",
+                )
+
+        fec_cands = ballot_data.get("federal_candidates") or []
+        if fec_cands:
+            with st.expander(f"Active Federal Candidate Filings ({len(fec_cands)})", expanded=not contests):
+                for fi, fc in enumerate(fec_cands):
+                    years = ", ".join(str(y) for y in fc.get("election_years", []))
+                    sub = f"{fc.get('office', '')} · Cycles: {years}" if years else fc.get("office", "")
+                    _render_person_action_row(
+                        fc["name"],
+                        fc.get("party"),
+                        sub,
+                        fc.get("url"),
+                        fc.get("research_query"),
+                        f"fec_{fi}",
+                    )
 
     if st.session_state.get("ballot_research_result"):
         st.divider()
