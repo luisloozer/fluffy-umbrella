@@ -111,8 +111,16 @@ class ComparisonRequest(BaseModel):
 
 
 class BallotQuery(BaseModel):
-    address: str = Field(min_length=8, max_length=300)
+    address: str | None = Field(default=None, min_length=5, max_length=300)
+    city: str | None = Field(default=None, min_length=2, max_length=120)
+    state: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
     election_id: str | None = Field(default=None, max_length=40)
+
+    @model_validator(mode="after")
+    def require_address_or_city_state(self) -> BallotQuery:
+        if not self.address and not (self.city and self.state):
+            raise ValueError("Provide either a street address or both city and state.")
+        return self
 
 
 class TranslationRequest(BaseModel):
