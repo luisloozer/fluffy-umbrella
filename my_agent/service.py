@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import tempfile
 import threading
 from collections.abc import Coroutine
@@ -10,10 +9,10 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 import httpx
-from dotenv import load_dotenv
 
 from agents import CivicAgentEngine, create_genai_client
 from cache import CacheStore
+from config import get_secret, sync_streamlit_secrets
 from retrieval import fetch_ballot, fetch_official_records, fetch_speech_text
 from schemas import (
     BallotQuery,
@@ -39,22 +38,8 @@ class ServiceError(Exception):
         self.detail = detail
 
 
-def load_secrets_into_env() -> None:
-    """Load .env locally and sync Streamlit st.secrets (if present) into os.environ."""
-    load_dotenv()
-    try:
-        import streamlit as st
-
-        for key, value in st.secrets.items():
-            if isinstance(value, (str, int, float, bool)) and str(value).strip() and not os.getenv(key):
-                os.environ[key] = str(value).strip()
-    except Exception:
-        # st.secrets is unavailable outside Streamlit or when no secrets.toml exists.
-        pass
-
-
 def resolve_db_path() -> Path:
-    custom = os.getenv("CIVIC_DB_PATH")
+    custom = get_secret("CIVIC_DB_PATH")
     if custom:
         return Path(custom)
     candidate = BASE_DIR / "cache.db"
@@ -99,8 +84,8 @@ class CivicService:
     """Shared async service orchestrating caching, retrieval, Gemini grounding, and translation."""
 
     def __init__(self, db_path: Path | None = None) -> None:
-        load_secrets_into_env()
-        self.default_ttl = int(os.getenv("CACHE_TTL_SECONDS", "3600"))
+        sync_streamlit_secrets()
+        self.default_ttl = int(get_secret("CACHE_TTL_SECONDS", "3600"))
         self.cache = CacheStore(db_path or resolve_db_path())
         self.http: httpx.AsyncClient | None = None
         self.engine: CivicAgentEngine | None = None
@@ -113,7 +98,7 @@ class CivicService:
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
         )
         genai_client = create_genai_client()
-        max_conc = max(1, int(os.getenv("MAX_CONCURRENT_LLM", "6")))
+        max_conc = max(1, int(get_secret("MAX_CONCURRENT_LLM", "6")))
         self.engine = CivicAgentEngine(genai_client, max_concurrency=max_conc) if genai_client else None
         self.translate_lock = asyncio.Lock()
 
@@ -135,7 +120,7 @@ class CivicService:
         return self.http
 
     def _translate_provider(self) -> str | None:
-        if os.getenv("GOOGLE_CLOUD_PROJECT"):
+        if get_secret("GOOGLE_CLOUD_PROJECT"):
             return "cloud_translate"
         if self.engine is not None:
             return "gemini"
@@ -146,10 +131,10 @@ class CivicService:
         return {
             "status": "ok",
             "gemini_configured": self.engine is not None,
-            "civic_api_configured": bool(os.getenv("CIVIC_API_KEY")),
-            "fec_configured": bool(os.getenv("FEC_API_KEY")),
-            "congress_configured": bool(os.getenv("CONGRESS_API_KEY")),
-            "openstates_configured": bool(os.getenv("OPENSTATES_API_KEY")),
+            "civic_api_configured": bool(get_secret("CIVIC_API_KEY")),
+            "fec_configured": bool(get_secret("FEC_API_KEY")),
+            "congress_configured": bool(get_secret("CONGRESS_API_KEY")),
+            "openstates_configured": bool(get_secret("OPENSTATES_API_KEY")),
             "translate_configured": provider is not None,
             "translate_provider": provider,
             "cache": self.cache.stats(),
@@ -322,7 +307,7 @@ class CivicService:
         if not texts:
             return {"translations": [], "provider": self._translate_provider(), "cached": True}
 
-        project = os.getenv("GOOGLE_CLOUD_PROJECT")
+        project = get_secret("GOOGLE_CLOUD_PROJECT")
         if not project and self.engine is None:
             raise ServiceError(
                 503, "Translation not configured. Set GOOGLE_API_KEY or GOOGLE_CLOUD_PROJECT."
