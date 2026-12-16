@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import datetime
 import ipaddress
-import os
 import re
 import socket
 from html.parser import HTMLParser
@@ -13,6 +12,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from cache import CacheStore
+from config import get_secret
 
 RECORDS_TTL_SECONDS = 6 * 3600
 CONGRESS_STATE_TTL_SECONDS = 24 * 3600
@@ -141,9 +141,9 @@ async def fetch_official_records(
     cycle: int | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch, cache, filter, and compact official candidate/legislator records."""
-    fec_key = os.getenv("FEC_API_KEY")
-    congress_key = os.getenv("CONGRESS_API_KEY")
-    openstates_key = os.getenv("OPENSTATES_API_KEY")
+    fec_key = get_secret("FEC_API_KEY")
+    congress_key = get_secret("CONGRESS_API_KEY")
+    openstates_key = get_secret("OPENSTATES_API_KEY")
 
     async def get_fec() -> dict[str, Any]:
         params: dict[str, Any] = {"q": name, "api_key": fec_key, "per_page": 10}
@@ -333,7 +333,7 @@ async def fetch_ballot(
     election_id: str | None = None,
 ) -> dict[str, Any]:
     """Lookup ballot contests for an address without persisting the raw address to disk."""
-    key = os.getenv("CIVIC_API_KEY")
+    key = get_secret("CIVIC_API_KEY")
     base_result: dict[str, Any] = {
         "election": {},
         "state": None,
