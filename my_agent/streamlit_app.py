@@ -1,0 +1,624 @@
+from __future__ import annotations
+
+from typing import Any
+
+import streamlit as st
+from pydantic import ValidationError
+
+from retrieval import STATE_FIPS
+from schemas import (
+    BallotQuery,
+    CandidateQuery,
+    ComparisonRequest,
+    CurrentEventViewsQuery,
+    SpeechSummarizeRequest,
+)
+from service import AsyncLoopRunner, CivicService, ServiceError
+
+st.set_page_config(
+    page_title="CivicBrief — Non-Partisan Civic Research",
+    page_icon="🏛️",
+    layout="wide",
+)
+
+
+@st.cache_resource
+def get_runtime() -> tuple[AsyncLoopRunner, CivicService]:
+    runner = AsyncLoopRunner()
+    service = CivicService()
+    runner.run(service.startup())
+    return runner, service
+
+
+runner, service = get_runtime()
+
+
+def run_async(coro: Any, timeout: float = 180.0) -> Any:
+    return runner.run(coro, timeout=timeout)
+
+
+_SKIP_TRANSLATE_KEYS = {
+    "url",
+    "source_url",
+    "source_urls",
+    "candidate_url",
+    "kind",
+    "date",
+    "source_type",
+    "bioguide_id",
+    "candidate_id",
+    "id",
+    "state",
+    "cycle",
+    "politician",
+    "speaker",
+}
+
+
+def _collect_strings(obj: Any, out: list[str], key: str | None = None) -> None:
+    if key in _SKIP_TRANSLATE_KEYS:
+        return
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s and not s.startswith(("http://", "https://")):
+            out.append(obj)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_strings(item, out, key=key)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _collect_strings(v, out, key=k)
+
+
+def _apply_translations(obj: Any, mapping: dict[str, str], key: str | None = None) -> Any:
+    if key in _SKIP_TRANSLATE_KEYS:
+        return obj
+    if isinstance(obj, str):
+        return mapping.get(obj, obj)
+    if isinstance(obj, list):
+        return [_apply_translations(item, mapping, key=key) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _apply_translations(v, mapping, key=k) for k, v in obj.items()}
+    return obj
+
+
+def _translate_payload(payload: Any, lang: str) -> Any:
+    """Batch-translate all display strings in a report payload in a single cached call."""
+    if not payload or lang == "en":
+        return payload
+    texts: list[str] = []
+    _collect_strings(payload, texts)
+    if not texts:
+        return payload
+    unique = list(dict.fromkeys(texts))
+    try:
+        res = run_async(service.translate_batch(unique, lang))
+        mapping = dict(zip(unique, res.get("translations", unique)))
+        return _apply_translations(payload, mapping)
+    except ServiceError:
+        return payload
+
+
+def _render_sources(sources: list[dict[str, Any]]) -> None:
+    if not sources:
+        return
+    with st.expander(f"Sources ({len(sources)})", expanded=False):
+        for src in sources:
+            title = src.get("title") or "Source"
+            url = src.get("url") or ""
+            date = f" ({src['date']})" if src.get("date") else ""
+            if url:
+                st.markdown(f"- [{title}]({url}){date}")
+            else:
+                st.markdown(f"- {title}{date}")
+
+
+def _render_attributed_items(title: str, items: list[dict[str, Any]]) -> None:
+    if not items:
+        return
+    st.markdown(f"**{title}**")
+    for item in items:
+        stmt = item.get("statement", "")
+        attr = item.get("attribution", "")
+        kind = item.get("kind", "")
+        url = item.get("source_url")
+        badge = f"`{kind}` " if kind else ""
+        link = f" ([source]({url}))" if url else ""
+        st.markdown(f"- {badge}{stmt} — *{attr}*{link}")
+
+
+def _render_official_records(records: list[dict[str, Any]]) -> None:
+    with st.expander("Official Registry Matches (FEC / Congress.gov / Open States)", expanded=False):
+        for src in records:
+            st.markdown(f"**{src.get('source')}**: `{src.get('status')}`")
+            matches = src.get("matches") or []
+            for m in matches:
+                url = m.get("url")
+                label = m.get("name") or m.get("candidate_id") or m.get("bioguide_id") or "Record"
+                extra = {k: v for k, v in m.items() if k not in {"name", "url"} and v}
+                if url:
+                    st.markdown(f"  - [{label}]({url}) — `{extra}`")
+                else:
+                    st.markdown(f"  - {label} — `{extra}`")
+
+
+def _render_candidate_report(data: dict[str, Any], lang: str = "en") -> None:
+    st.caption(data.get("notice", ""))
+    report = _translate_payload(data.get("report"), lang)
+    if report:
+        if report.get("identity_note"):
+            st.info(report["identity_note"])
+        _render_attributed_items("Background & Public Service", report.get("background", []))
+        _render_attributed_items("Policy Proposals", report.get("policies", []))
+        _render_attributed_items("Current Event Views", report.get("current_event_views", []))
+        _render_attributed_items("Public Record & Finance", report.get("public_record", []))
+        if report.get("feasibility_and_authority"):
+            st.markdown("**Authority & Feasibility Notes**")
+            for note in report["feasibility_and_authority"]:
+                st.markdown(f"- {note}")
+        if report.get("missing_evidence"):
+            st.markdown("**Missing Evidence**")
+            for gap in report["missing_evidence"]:
+                st.markdown(f"- {gap}")
+        _render_sources(report.get("sources", []))
+    _render_official_records(data.get("records", []))
+
+
+# --- Sidebar ---
+status = service.health()
+with st.sidebar:
+    st.title("CivicBrief")
+    st.caption("Non-partisan speech, current-event, comparison & ballot research.")
+    st.markdown("**Configured Services**")
+    trans_label = (
+        f"✅ ({status['translate_provider']})"
+        if status["translate_configured"]
+        else "❌ Missing `GOOGLE_API_KEY`"
+    )
+    st.markdown(
+        f"- Gemini AI: {'✅' if status['gemini_configured'] else '❌ Missing `GOOGLE_API_KEY`'}\n"
+        f"- Ballot Lookup: {'✅' if status['civic_api_configured'] else '❌ Missing `CIVIC_API_KEY`'}\n"
+        f"- FEC / Congress / OpenStates: "
+        f"{'✅' if (status['fec_configured'] or status['congress_configured'] or status['openstates_configured']) else '⚠️ Optional keys unset'}\n"
+        f"- Translation: {trans_label}"
+    )
+
+    lang_options = {"English": "en", "Español": "es", "Français": "fr", "中文": "zh", "العربية": "ar"}
+    selected_lang_label = st.selectbox(
+        "Report Language",
+        options=list(lang_options.keys()),
+        disabled=not status["translate_configured"],
+        help="Uses GOOGLE_API_KEY (Gemini) by default, or Cloud Translation if GOOGLE_CLOUD_PROJECT is set.",
+    )
+    active_lang = lang_options[selected_lang_label] if status["translate_configured"] else "en"
+
+    st.divider()
+    st.caption(
+        "Neutrality notice: Outputs summarize retrieved sources and official registries. "
+        "They do not verify ballot eligibility or recommend voting choices."
+    )
+
+st.session_state.setdefault("compare_pool", [])
+st.session_state.setdefault("ballot_result", None)
+st.session_state.setdefault("ballot_research_result", None)
+
+st.title("🏛️ CivicBrief")
+tab_ballot, tab_speech, tab_views, tab_compare = st.tabs(
+    ["🗳️ My Ballot", "🎙️ Speech Summarizer", "📰 Current Event Views", "⚖️ Compare Politicians"]
+)
+
+def _render_person_action_row(
+    name: str,
+    party: str | None,
+    subtitle: str | None,
+    url: str | None,
+    rq: dict[str, Any] | None,
+    key_prefix: str,
+) -> None:
+    c1, c2, c3 = st.columns([3, 1, 1])
+    party_str = f" ({party})" if party else ""
+    c1.markdown(f"**{name}**{party_str}")
+    if subtitle:
+        c1.caption(subtitle)
+    if url:
+        c1.markdown(f"[Official profile]({url})")
+    if rq and c2.button("Research", key=f"res_{key_prefix}"):
+        with st.spinner(f"Researching {name}..."):
+            st.session_state["ballot_research_result"] = run_async(
+                service.research_candidate(CandidateQuery(**rq))
+            )
+    if rq and c3.button("+ Compare", key=f"cmp_{key_prefix}"):
+        pool = st.session_state["compare_pool"]
+        if len(pool) >= 4:
+            st.warning("Comparison pool holds up to 4 politicians.")
+        elif not any(p["name"].casefold() == rq["name"].casefold() for p in pool):
+            idx = len(pool)
+            pool.append(rq)
+            st.session_state[f"cmp_name_{idx}"] = rq.get("name", "")
+            st.session_state[f"cmp_state_{idx}"] = rq.get("state", "")
+            st.session_state[f"cmp_office_{idx}"] = rq.get("office", "")
+            st.session_state[f"cmp_cycle_{idx}"] = str(rq["cycle"]) if rq.get("cycle") else ""
+            st.success(f"Added {rq['name']} to Compare tab.")
+
+
+# --- Tab 1: My Ballot & Representatives ---
+with tab_ballot:
+    st.subheader("Find Ballot Contests & Current Representatives")
+    st.caption(
+        "Combines Google Civic active ballots (when an election is live) with year-round "
+        "federal/state district lookup (Census Geocoder + Congress.gov + Open States + FEC)."
+    )
+
+    lookup_mode = st.radio(
+        "Lookup Method",
+        ["Filter by City & State", "By Street Address"],
+        horizontal=True,
+    )
+
+    elections_info = run_async(service.list_elections())
+    active_elections = elections_info.get("elections") or []
+    election_choices: dict[str, str | None] = {"Auto-detect active election": None}
+    for el in active_elections:
+        label = f"{el.get('name', 'Election')} ({el.get('electionDay', '')}) [ID {el.get('id')}]"
+        election_choices[label] = str(el.get("id"))
+
+    selected_address: str | None = None
+    selected_city: str | None = None
+    selected_state: str | None = None
+
+    if lookup_mode == "Filter by City & State":
+        state_codes = sorted(STATE_FIPS.keys())
+        c_st, c_filter = st.columns([1, 2])
+        selected_state = c_st.selectbox(
+            "State",
+            options=state_codes,
+            format_func=lambda code: f"{code} — {STATE_FIPS[code][1]}",
+        )
+        all_cities = run_async(service.list_state_cities(selected_state))
+        city_query = c_filter.text_input(
+            "Type letters your city contains to narrow options",
+            placeholder="e.g. aust, spring, oak...",
+        )
+        needle = city_query.strip().casefold()
+        filtered_cities = (
+            [c for c in all_cities if needle in c.casefold()] if needle else all_cities
+        )
+
+        if filtered_cities:
+            if len(filtered_cities) == 1:
+                st.success(f"Narrowed to 1 city: **{filtered_cities[0]}, {selected_state}**")
+            else:
+                st.caption(f"{len(filtered_cities)} matching cities in {selected_state}")
+            selected_city = st.selectbox("Matching Cities", options=filtered_cities)
+        else:
+            if all_cities and needle:
+                st.warning("No Census-listed city matched those letters; using your typed text instead.")
+            selected_city = city_query.strip() or None
+    else:
+        selected_address = st.text_input(
+            "Residential Street Address",
+            placeholder="1600 Pennsylvania Ave NW, Washington, DC 20500",
+        )
+
+    el_col1, el_col2 = st.columns([3, 1])
+    chosen_el_label = el_col1.selectbox("Google Civic Election (optional)", options=list(election_choices.keys()))
+    manual_eid = el_col2.text_input("Or Election ID", placeholder="e.g. 9000")
+    effective_eid = manual_eid.strip() or election_choices[chosen_el_label]
+
+    if st.button("Look Up Ballot & Representatives", type="primary"):
+        try:
+            q = BallotQuery(
+                address=selected_address.strip() if selected_address else None,
+                city=selected_city.strip() if selected_city else None,
+                state=selected_state,
+                election_id=effective_eid,
+            )
+            with st.spinner("Looking up ballot contests and district representatives..."):
+                st.session_state["ballot_result"] = run_async(service.ballot_lookup(q))
+                st.session_state["ballot_research_result"] = None
+        except ValidationError as exc:
+            st.warning(exc.errors()[0]["msg"])
+        except ServiceError as exc:
+            st.error(exc.detail)
+
+    ballot_data = st.session_state.get("ballot_result")
+    if ballot_data:
+        loc = ballot_data.get("location_info") or {}
+        loc_parts = [
+            p
+            for p in (
+                loc.get("city"),
+                loc.get("county") and f"{loc['county']} County",
+                ballot_data.get("state"),
+                loc.get("congressional_district")
+                and f"Congressional District {loc['congressional_district']}",
+            )
+            if p
+        ]
+        if loc_parts:
+            st.caption(f"Resolved location ({loc.get('geocoder', 'lookup')}): " + " · ".join(loc_parts))
+
+        election = ballot_data.get("election") or {}
+        if election:
+            st.markdown(f"### {election.get('name', 'Election')} ({election.get('electionDay', '')})")
+        st.info(
+            f"{ballot_data.get('notice', '')} Official election office: {ballot_data.get('official_url')}"
+        )
+
+        if ballot_data.get("civic_error"):
+            with st.expander("Google Civic API Diagnostic", expanded=False):
+                st.code(f"status={ballot_data.get('civic_status')} | {ballot_data['civic_error']}")
+                st.caption(
+                    "Google Civic `voterinfo` only returns contests shortly before an election "
+                    "and retired its year-round representatives endpoint in April 2025."
+                )
+
+        contests = ballot_data.get("candidate_contests") or []
+        if contests:
+            st.markdown("### Active Ballot Contests")
+            for ci, contest in enumerate(contests):
+                district = f" — {contest['district']}" if contest.get("district") else ""
+                with st.expander(f"{contest.get('office', 'Contest')}{district}", expanded=True):
+                    for ki, cand in enumerate(contest.get("candidates", [])):
+                        _render_person_action_row(
+                            cand["name"],
+                            cand.get("party"),
+                            None,
+                            cand.get("candidate_url"),
+                            cand.get("research_query"),
+                            f"ballot_{ci}_{ki}",
+                        )
+
+        referendums = ballot_data.get("referendums") or []
+        if referendums:
+            st.markdown("### Ballot Measures & Referendums")
+            for ref in referendums:
+                with st.expander(ref.get("title") or "Ballot Measure"):
+                    if ref.get("subtitle"):
+                        st.markdown(f"*{ref['subtitle']}*")
+                    if ref.get("text"):
+                        st.write(ref["text"])
+                    if ref.get("pro_statement"):
+                        st.markdown(f"**Pro:** {ref['pro_statement']}")
+                    if ref.get("con_statement"):
+                        st.markdown(f"**Con:** {ref['con_statement']}")
+                    if ref.get("url"):
+                        st.markdown(f"[Official measure link]({ref['url']})")
+
+        reps = ballot_data.get("current_representatives") or []
+        if reps:
+            st.markdown("### Current Federal & State Representatives")
+            for ri, rep in enumerate(reps):
+                _render_person_action_row(
+                    rep["name"],
+                    rep.get("party"),
+                    f"{rep.get('office', '')} · Source: {rep.get('source', '')}",
+                    rep.get("url"),
+                    rep.get("research_query"),
+                    f"rep_{ri}",
+                )
+
+        fec_cands = ballot_data.get("federal_candidates") or []
+        if fec_cands:
+            with st.expander(f"Active Federal Candidate Filings ({len(fec_cands)})", expanded=not contests):
+                for fi, fc in enumerate(fec_cands):
+                    years = ", ".join(str(y) for y in fc.get("election_years", []))
+                    sub = f"{fc.get('office', '')} · Cycles: {years}" if years else fc.get("office", "")
+                    _render_person_action_row(
+                        fc["name"],
+                        fc.get("party"),
+                        sub,
+                        fc.get("url"),
+                        fc.get("research_query"),
+                        f"fec_{fi}",
+                    )
+
+    if st.session_state.get("ballot_research_result"):
+        st.divider()
+        br = st.session_state["ballot_research_result"]
+        st.markdown(f"### Candidate Brief: {br['candidate']['name']}")
+        _render_candidate_report(br, active_lang)
+
+# --- Tab 2: Speech Summarizer ---
+with tab_speech:
+    st.subheader("Summarize a Political Speech")
+    input_mode = st.radio("Input Source", ["Paste Transcript", "Public Speech URL"], horizontal=True)
+    with st.form("speech_form"):
+        if input_mode == "Paste Transcript":
+            speech_text = st.text_area("Speech Transcript", height=220, placeholder="Paste full or partial speech transcript...")
+            speech_url = None
+        else:
+            speech_url = st.text_input("Public Speech URL", placeholder="https://...")
+            speech_text = None
+        mc1, mc2, mc3 = st.columns(3)
+        speaker = mc1.text_input("Speaker (optional)")
+        speech_title = mc2.text_input("Title / Event (optional)")
+        speech_date = mc3.text_input("Date (optional)", placeholder="YYYY-MM-DD")
+        verify_claims = st.checkbox("Verify factual claims with Google Search", value=False)
+        speech_submitted = st.form_submit_button("Summarize Speech", type="primary")
+
+    if speech_submitted:
+        try:
+            req = SpeechSummarizeRequest(
+                text=speech_text.strip() if speech_text else None,
+                speech_url=speech_url.strip() if speech_url else None,
+                speaker=speaker.strip() or None,
+                title=speech_title.strip() or None,
+                date=speech_date.strip() or None,
+                verify_claims=verify_claims,
+            )
+            with st.spinner("Analyzing speech..."):
+                res = run_async(service.summarize_speech(req))
+            summary = _translate_payload(res["summary"], active_lang)
+            st.markdown("### Overview")
+            st.write(summary.get("overview", ""))
+
+            c1, c2 = st.columns(2)
+            with c1:
+                st.markdown("**Main Themes**")
+                for t in summary.get("main_themes", []):
+                    st.markdown(f"- {t}")
+            with c2:
+                st.markdown("**Policy Proposals**")
+                for p in summary.get("policy_proposals", []):
+                    st.markdown(f"- {p}")
+
+            if summary.get("claims_and_quotes"):
+                st.markdown("### Key Claims & Quotes")
+                for item in summary["claims_and_quotes"]:
+                    st.markdown(f"- `{item['kind']}` **{item['claim']}**")
+                    if item.get("quote"):
+                        st.caption(f"Quote: “{item['quote']}”")
+                    if item.get("verification_context"):
+                        ctx = item["verification_context"]
+                        url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
+                        st.markdown(f"  - Context: {ctx}{url}")
+
+            if summary.get("omissions_and_caveats"):
+                st.markdown("**Omissions & Caveats**")
+                for o in summary["omissions_and_caveats"]:
+                    st.markdown(f"- {o}")
+
+            _render_sources(summary.get("sources", []))
+        except ValidationError as exc:
+            st.warning(exc.errors()[0]["msg"])
+        except ServiceError as exc:
+            st.error(exc.detail)
+
+# --- Tab 3: Current Event Views ---
+with tab_views:
+    st.subheader("Politician Views on Current Events")
+    with st.form("views_form"):
+        vc1, vc2 = st.columns(2)
+        politician = vc1.text_input("Politician Name", placeholder="e.g. Bernie Sanders")
+        topic = vc2.text_input("Current Event or Policy Topic", placeholder="e.g. AI regulation, tariffs, clean energy")
+        vc3, vc4, vc5 = st.columns(3)
+        v_state = vc3.text_input("State (optional, 2 letters)", max_chars=2, placeholder="VT")
+        v_cycle = vc4.text_input("Election Cycle (optional)", placeholder="2026")
+        v_office = vc5.text_input("Office (optional)", placeholder="U.S. Senate")
+        views_submitted = st.form_submit_button("Summarize Views", type="primary")
+
+    if views_submitted:
+        try:
+            q = CurrentEventViewsQuery(
+                politician=politician.strip(),
+                topic=topic.strip(),
+                state=v_state.strip().upper() or None,
+                cycle=int(v_cycle.strip()) if v_cycle.strip() else None,
+                office=v_office.strip() or None,
+            )
+            with st.spinner("Gathering grounded statements and records..."):
+                res = run_async(service.current_event_views(q))
+            views = _translate_payload(res["views"], active_lang)
+            st.caption(res.get("notice", ""))
+            st.markdown(f"### {views['politician']} on {views['topic']}")
+            st.write(views.get("summary", ""))
+            _render_attributed_items("Dated Positions & Quotes", views.get("dated_positions", []))
+            if views.get("stance_shifts_or_nuance"):
+                st.markdown("**Stance Shifts & Nuance**")
+                for s in views["stance_shifts_or_nuance"]:
+                    st.markdown(f"- {s}")
+            _render_attributed_items("Related Legislative / Official Actions", views.get("related_actions", []))
+            if views.get("missing_evidence"):
+                st.markdown("**Missing Evidence**")
+                for m in views["missing_evidence"]:
+                    st.markdown(f"- {m}")
+            _render_sources(views.get("sources", []))
+            _render_official_records(res.get("records", []))
+        except (ValidationError, ValueError) as exc:
+            st.warning(str(exc))
+        except ServiceError as exc:
+            st.error(exc.detail)
+
+# --- Tab 4: Compare Politicians ---
+with tab_compare:
+    st.subheader("Compare Politicians Side-by-Side")
+    pool = st.session_state["compare_pool"]
+    if pool:
+        st.caption("Pre-loaded from My Ballot:")
+        pcols = st.columns(len(pool) + 1)
+        for idx, p in enumerate(pool):
+            pcols[idx].info(f"{p['name']} ({p.get('state', '')} {p.get('office', '')})")
+        if pcols[-1].button("Clear Ballot Pool"):
+            st.session_state["compare_pool"] = []
+            for idx in range(4):
+                for prefix in ("cmp_name_", "cmp_state_", "cmp_office_", "cmp_cycle_"):
+                    st.session_state.pop(f"{prefix}{idx}", None)
+            st.rerun()
+
+    num_cands = st.number_input("Number of politicians to compare", min_value=2, max_value=4, value=max(2, min(4, len(pool) or 2)))
+    with st.form("compare_form"):
+        cand_inputs: list[dict[str, Any]] = []
+        cols = st.columns(int(num_cands))
+        for i, col in enumerate(cols):
+            preset = pool[i] if i < len(pool) else {}
+            with col:
+                st.markdown(f"**Politician {i + 1}**")
+                cname = st.text_input("Name", value=preset.get("name", ""), key=f"cmp_name_{i}")
+                cstate = st.text_input("State (opt)", value=preset.get("state", ""), max_chars=2, key=f"cmp_state_{i}")
+                coffice = st.text_input("Office (opt)", value=preset.get("office", ""), key=f"cmp_office_{i}")
+                ccycle = st.text_input("Cycle (opt)", value=str(preset.get("cycle", "")) if preset.get("cycle") else "", key=f"cmp_cycle_{i}")
+                cand_inputs.append({"name": cname, "state": cstate, "office": coffice, "cycle": ccycle})
+
+        topics_raw = st.text_input("Focus Topics (comma-separated, optional)", placeholder="economy, healthcare, immigration")
+        same_contest = st.checkbox("Require same contest (state, office, cycle)", value=False)
+        cmp_submitted = st.form_submit_button("Compare Politicians", type="primary")
+
+    if cmp_submitted:
+        try:
+            candidates = [
+                CandidateQuery(
+                    name=c["name"].strip(),
+                    state=c["state"].strip().upper() or None,
+                    office=c["office"].strip() or None,
+                    cycle=int(c["cycle"].strip()) if c["cycle"].strip() else None,
+                )
+                for c in cand_inputs
+            ]
+            topics = [t.strip() for t in topics_raw.split(",") if t.strip()]
+            req = ComparisonRequest(
+                candidates=candidates,
+                topics=topics,
+                same_contest_only=same_contest,
+            )
+            with st.spinner("Researching candidates concurrently and synthesizing comparison..."):
+                res = run_async(service.compare_politicians(req))
+
+            comp = _translate_payload(res.get("comparison"), active_lang)
+            if comp:
+                st.markdown("### Side-by-Side Comparison")
+                st.write(comp.get("overview", ""))
+                if comp.get("shared_positions"):
+                    st.markdown("**Shared Positions**")
+                    for sp in comp["shared_positions"]:
+                        st.markdown(f"- {sp}")
+
+                for row in comp.get("issue_comparisons", []):
+                    with st.expander(f"Issue: {row['issue']}", expanded=True):
+                        p_cols = st.columns(len(row.get("positions", [])) or 1)
+                        for pcol, pos in zip(p_cols, row.get("positions", [])):
+                            with pcol:
+                                st.markdown(f"**{pos['politician']}**")
+                                st.write(pos["position"])
+                                for u in pos.get("source_urls", []):
+                                    st.markdown(f"[source]({u})")
+                        st.markdown(f"**Key differences:** {row.get('key_differences', '')}")
+                        if row.get("evidence_gaps"):
+                            st.caption(f"Evidence gaps: {row['evidence_gaps']}")
+
+                if comp.get("record_contrasts"):
+                    st.markdown("**Record Contrasts**")
+                    for rc in comp["record_contrasts"]:
+                        st.markdown(f"- {rc}")
+                st.caption(comp.get("methodology_note", ""))
+
+            st.markdown("### Individual Grounded Profiles")
+            rcols = st.columns(len(res["candidates"]))
+            for rcol, cand_res in zip(rcols, res["candidates"]):
+                with rcol:
+                    st.markdown(f"#### {cand_res['candidate']['name']}")
+                    _render_candidate_report(cand_res, active_lang)
+        except (ValidationError, ValueError) as exc:
+            st.warning(str(exc))
+        except ServiceError as exc:
+            st.error(exc.detail)

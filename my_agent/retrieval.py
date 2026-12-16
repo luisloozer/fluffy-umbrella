@@ -1,0 +1,946 @@
+from __future__ import annotations
+
+import asyncio
+import datetime
+import ipaddress
+import re
+import socket
+from html.parser import HTMLParser
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+from cache import CacheStore
+from config import get_secret
+
+RECORDS_TTL_SECONDS = 6 * 3600
+CONGRESS_STATE_TTL_SECONDS = 24 * 3600
+ELECTION_LIST_TTL_SECONDS = 12 * 3600
+CITIES_TTL_SECONDS = 7 * 86400
+BALLOT_TTL_SECONDS = 15 * 60
+MAX_SPEECH_HTML_BYTES = 2 * 1024 * 1024
+MAX_SPEECH_TEXT_CHARS = 180_000
+
+STATE_FIPS: dict[str, tuple[str, str]] = {
+    "AL": ("01", "Alabama"), "AK": ("02", "Alaska"), "AZ": ("04", "Arizona"),
+    "AR": ("05", "Arkansas"), "CA": ("06", "California"), "CO": ("08", "Colorado"),
+    "CT": ("09", "Connecticut"), "DE": ("10", "Delaware"), "DC": ("11", "District of Columbia"),
+    "FL": ("12", "Florida"), "GA": ("13", "Georgia"), "HI": ("15", "Hawaii"),
+    "ID": ("16", "Idaho"), "IL": ("17", "Illinois"), "IN": ("18", "Indiana"),
+    "IA": ("19", "Iowa"), "KS": ("20", "Kansas"), "KY": ("21", "Kentucky"),
+    "LA": ("22", "Louisiana"), "ME": ("23", "Maine"), "MD": ("24", "Maryland"),
+    "MA": ("25", "Massachusetts"), "MI": ("26", "Michigan"), "MN": ("27", "Minnesota"),
+    "MS": ("28", "Mississippi"), "MO": ("29", "Missouri"), "MT": ("30", "Montana"),
+    "NE": ("31", "Nebraska"), "NV": ("32", "Nevada"), "NH": ("33", "New Hampshire"),
+    "NJ": ("34", "New Jersey"), "NM": ("35", "New Mexico"), "NY": ("36", "New York"),
+    "NC": ("37", "North Carolina"), "ND": ("38", "North Dakota"), "OH": ("39", "Ohio"),
+    "OK": ("40", "Oklahoma"), "OR": ("41", "Oregon"), "PA": ("42", "Pennsylvania"),
+    "RI": ("44", "Rhode Island"), "SC": ("45", "South Carolina"), "SD": ("46", "South Dakota"),
+    "TN": ("47", "Tennessee"), "TX": ("48", "Texas"), "UT": ("49", "Utah"),
+    "VT": ("50", "Vermont"), "VA": ("51", "Virginia"), "WA": ("53", "Washington"),
+    "WV": ("54", "West Virginia"), "WI": ("55", "Wisconsin"), "WY": ("56", "Wyoming"),
+}
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _name_tokens(name: str) -> set[str]:
+    return {t for t in _TOKEN_RE.findall(name.casefold()) if len(t) > 1}
+
+
+def _name_matches(query_name: str, candidate_name: str) -> bool:
+    q_tokens = _name_tokens(query_name)
+    c_tokens = _name_tokens(candidate_name)
+    if not q_tokens or not c_tokens:
+        return False
+    # Match if all query tokens appear or at least surname + one token overlap.
+    if q_tokens.issubset(c_tokens):
+        return True
+    last = _TOKEN_RE.findall(query_name.casefold())[-1]
+    return last in c_tokens and len(q_tokens & c_tokens) >= max(1, len(q_tokens) - 1)
+
+
+async def _get_json(
+    client: httpx.AsyncClient,
+    source: str,
+    url: str,
+    params: dict[str, Any],
+    api_key: str | None,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    if not api_key:
+        return {"source": source, "status": "not configured", "url": url, "matches": []}
+    try:
+        resp = await client.get(url, params=params, headers=headers)
+        resp.raise_for_status()
+        return {"source": source, "status": "retrieved", "url": url, "raw": resp.json()}
+    except (httpx.HTTPError, ValueError):
+        return {"source": source, "status": "retrieval failed", "url": url, "matches": []}
+
+
+def _compact_fec(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    results = []
+    for item in raw.get("results", [])[:8]:
+        cid = item.get("candidate_id")
+        results.append(
+            {
+                "candidate_id": cid,
+                "name": item.get("name"),
+                "party": item.get("party_full") or item.get("party"),
+                "office": item.get("office_full") or item.get("office"),
+                "state": item.get("state"),
+                "district": item.get("district"),
+                "election_years": item.get("election_years", [])[-5:],
+                "incumbent_challenge": item.get("incumbent_challenge_full"),
+                "has_raised_funds": item.get("has_raised_funds"),
+                "url": f"https://www.fec.gov/data/candidate/{cid}/" if cid else None,
+            }
+        )
+    return results
+
+
+def _compact_congress(raw: dict[str, Any], query_name: str) -> list[dict[str, Any]]:
+    members = raw.get("members", [])
+    matches = []
+    for m in members:
+        member_name = m.get("name") or ""
+        if not _name_matches(query_name, member_name):
+            continue
+        bioguide = m.get("bioguideId")
+        terms = (m.get("terms") or {}).get("item") or []
+        recent_terms = [
+            {
+                "chamber": t.get("chamber"),
+                "startYear": t.get("startYear"),
+                "endYear": t.get("endYear"),
+            }
+            for t in terms[-3:]
+        ]
+        matches.append(
+            {
+                "bioguide_id": bioguide,
+                "name": member_name,
+                "party": m.get("partyName"),
+                "state": m.get("state"),
+                "district": m.get("district"),
+                "recent_terms": recent_terms,
+                "url": f"https://www.congress.gov/member/{bioguide}" if bioguide else None,
+            }
+        )
+        if len(matches) >= 6:
+            break
+    return matches
+
+
+def _compact_openstates(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    matches = []
+    for person in raw.get("results", [])[:6]:
+        role = person.get("current_role") or {}
+        matches.append(
+            {
+                "id": person.get("id"),
+                "name": person.get("name"),
+                "party": person.get("party"),
+                "current_role": {
+                    "title": role.get("title"),
+                    "org_classification": role.get("org_classification"),
+                    "district": role.get("district"),
+                }
+                if role
+                else None,
+                "url": person.get("openstates_url"),
+            }
+        )
+    return matches
+
+
+async def fetch_official_records(
+    client: httpx.AsyncClient,
+    cache: CacheStore,
+    name: str,
+    state: str | None = None,
+    cycle: int | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch, cache, filter, and compact official candidate/legislator records."""
+    fec_key = get_secret("FEC_API_KEY")
+    congress_key = get_secret("CONGRESS_API_KEY")
+    openstates_key = get_secret("OPENSTATES_API_KEY")
+
+    async def get_fec() -> dict[str, Any]:
+        params: dict[str, Any] = {"q": name, "api_key": fec_key, "per_page": 10}
+        if state:
+            params["state"] = state
+        if cycle:
+            params["cycle"] = cycle
+        cache_key = f"{name.casefold().strip()}|{state or ''}|{cycle or ''}"
+
+        async def _load() -> dict[str, Any]:
+            res = await _get_json(
+                client,
+                "FEC",
+                "https://api.open.fec.gov/v1/candidates/search/",
+                params,
+                fec_key,
+            )
+            if "raw" in res:
+                res["matches"] = _compact_fec(res.pop("raw"))
+            return res
+
+        val, _ = await cache.get_or_compute(
+            "records:fec",
+            cache_key,
+            RECORDS_TTL_SECONDS,
+            _load,
+            should_cache=lambda v: v.get("status") == "retrieved",
+        )
+        return val
+
+    async def get_congress() -> dict[str, Any]:
+        if not state:
+            return {
+                "source": "Congress.gov",
+                "status": "skipped (state required)",
+                "url": "https://api.congress.gov/v3/member",
+                "matches": [],
+            }
+        url = f"https://api.congress.gov/v3/member/{state}"
+
+        async def _load_state() -> dict[str, Any]:
+            return await _get_json(
+                client,
+                "Congress.gov",
+                url,
+                {"api_key": congress_key, "format": "json", "limit": 250},
+                congress_key,
+            )
+
+        # Cache full state roster once per day, then filter by candidate name in Python.
+        roster, _ = await cache.get_or_compute(
+            "records:congress_state",
+            state,
+            CONGRESS_STATE_TTL_SECONDS,
+            _load_state,
+            should_cache=lambda v: v.get("status") == "retrieved",
+        )
+        out = {
+            "source": roster["source"],
+            "status": roster["status"],
+            "url": roster["url"],
+            "matches": [],
+        }
+        if "raw" in roster:
+            out["matches"] = _compact_congress(roster["raw"], name)
+        return out
+
+    async def get_openstates() -> dict[str, Any]:
+        if not state:
+            return {
+                "source": "Open States",
+                "status": "skipped (state required)",
+                "url": "https://v3.openstates.org/people",
+                "matches": [],
+            }
+        cache_key = f"{name.casefold().strip()}|{state.lower()}"
+
+        async def _load() -> dict[str, Any]:
+            res = await _get_json(
+                client,
+                "Open States",
+                "https://v3.openstates.org/people",
+                {"name": name, "jurisdiction": state.lower()},
+                openstates_key,
+                headers={"X-API-KEY": openstates_key} if openstates_key else None,
+            )
+            if "raw" in res:
+                res["matches"] = _compact_openstates(res.pop("raw"))
+            return res
+
+        val, _ = await cache.get_or_compute(
+            "records:openstates",
+            cache_key,
+            RECORDS_TTL_SECONDS,
+            _load,
+            should_cache=lambda v: v.get("status") == "retrieved",
+        )
+        return val
+
+    return list(await asyncio.gather(get_fec(), get_congress(), get_openstates()))
+
+
+def _infer_cycle(election_day: str | None) -> int:
+    if election_day and len(election_day) >= 4 and election_day[:4].isdigit():
+        return int(election_day[:4])
+    return datetime.date.today().year
+
+
+def _parse_ballot_response(data: dict[str, Any]) -> dict[str, Any]:
+    election = data.get("election") or {}
+    normalized_input = data.get("normalizedInput") or {}
+    state = (normalized_input.get("state") or "").upper()
+    cycle = _infer_cycle(election.get("electionDay"))
+
+    candidate_contests: list[dict[str, Any]] = []
+    referendums: list[dict[str, Any]] = []
+
+    for contest in data.get("contests", []):
+        ctype = (contest.get("type") or "").casefold()
+        if ctype == "referendum" or contest.get("referendumTitle"):
+            referendums.append(
+                {
+                    "title": contest.get("referendumTitle") or contest.get("ballotTitle"),
+                    "subtitle": contest.get("referendumSubtitle"),
+                    "text": contest.get("referendumText"),
+                    "pro_statement": contest.get("referendumProStatement"),
+                    "con_statement": contest.get("referendumConStatement"),
+                    "url": contest.get("referendumUrl"),
+                    "district": (contest.get("district") or {}).get("name"),
+                }
+            )
+            continue
+
+        office = contest.get("office") or contest.get("ballotTitle") or "Unknown Office"
+        parsed_candidates = []
+        for cand in contest.get("candidates", []):
+            cname = cand.get("name")
+            if not cname:
+                continue
+            research_query = (
+                {
+                    "name": cname,
+                    "state": state,
+                    "cycle": cycle,
+                    "office": office,
+                }
+                if len(state) == 2
+                else {"name": cname, "cycle": cycle, "office": office}
+            )
+            parsed_candidates.append(
+                {
+                    "name": cname,
+                    "party": cand.get("party"),
+                    "candidate_url": cand.get("candidateUrl"),
+                    "email": cand.get("email"),
+                    "phone": cand.get("phone"),
+                    "channels": cand.get("channels", []),
+                    "research_query": research_query,
+                }
+            )
+
+        candidate_contests.append(
+            {
+                "office": office,
+                "level": contest.get("level", []),
+                "roles": contest.get("roles", []),
+                "district": (contest.get("district") or {}).get("name"),
+                "number_elected": contest.get("numberElected"),
+                "candidates": parsed_candidates,
+            }
+        )
+
+    return {
+        "election": election,
+        "state": state or None,
+        "candidate_contests": candidate_contests,
+        "referendums": referendums,
+        "contests": data.get("contests", []),
+        "other_elections": data.get("otherElections", []),
+    }
+
+
+def _flip_last_first(name: str) -> str:
+    if "," not in name:
+        return name.strip()
+    last, rest = name.split(",", 1)
+    return f"{rest.strip()} {last.strip()}".strip()
+
+
+async def fetch_state_cities(
+    client: httpx.AsyncClient, cache: CacheStore, state_code: str
+) -> list[str]:
+    """Fetch incorporated places/cities for a US state from Census ACS (cached 7 days)."""
+    st_upper = state_code.strip().upper()
+    if st_upper not in STATE_FIPS:
+        return []
+    fips, state_name = STATE_FIPS[st_upper]
+
+    async def _load() -> list[str]:
+        try:
+            resp = await client.get(
+                "https://api.census.gov/data/2023/acs/acs5",
+                params={"get": "NAME", "for": "place:*", "in": f"state:{fips}"},
+            )
+            resp.raise_for_status()
+            rows = resp.json()
+        except (httpx.HTTPError, ValueError):
+            return []
+
+        suffix_re = re.compile(
+            r"\s+(?:city|town|village|borough|municipality|CDP)$", re.IGNORECASE
+        )
+        seen: set[str] = set()
+        cities: list[str] = []
+        for row in rows[1:]:
+            if not row:
+                continue
+            raw_name = str(row[0])
+            if f", {state_name}" in raw_name:
+                raw_name = raw_name.split(f", {state_name}", 1)[0]
+            clean = suffix_re.sub("", raw_name).strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                cities.append(clean)
+        cities.sort()
+        return cities
+
+    result, _ = await cache.get_or_compute(
+        "geo:cities", st_upper, CITIES_TTL_SECONDS, _load, should_cache=bool
+    )
+    return result
+
+
+async def fetch_civic_elections(
+    client: httpx.AsyncClient, cache: CacheStore
+) -> dict[str, Any]:
+    """Fetch active elections list from Google Civic Information API."""
+    key = get_secret("CIVIC_API_KEY")
+    if not key:
+        return {"status": "not_configured", "error": "CIVIC_API_KEY not configured.", "elections": []}
+
+    async def _load() -> dict[str, Any]:
+        try:
+            resp = await client.get(
+                "https://www.googleapis.com/civicinfo/v2/elections", params={"key": key}
+            )
+            if resp.status_code >= 400:
+                err = _extract_google_error(resp)
+                return {"status": "error", "error": err, "elections": []}
+            data = resp.json()
+            elections = [
+                e
+                for e in data.get("elections", [])
+                if str(e.get("id")) != "2000"  # Exclude Google's VIP Test Election by default.
+            ]
+            return {"status": "ok", "error": None, "elections": elections}
+        except (httpx.HTTPError, ValueError) as exc:
+            return {"status": "error", "error": str(exc), "elections": []}
+
+    res, _ = await cache.get_or_compute(
+        "ballot:elections",
+        "list",
+        ELECTION_LIST_TTL_SECONDS,
+        _load,
+        should_cache=lambda v: v.get("status") == "ok",
+    )
+    return res
+
+
+def _extract_google_error(resp: httpx.Response) -> str:
+    try:
+        payload = resp.json()
+        err = payload.get("error") or {}
+        msg = err.get("message") or resp.reason_phrase or f"HTTP {resp.status_code}"
+        reasons = [e.get("reason") for e in err.get("errors", []) if e.get("reason")]
+        reason_str = f" ({', '.join(reasons)})" if reasons else ""
+        return f"HTTP {resp.status_code}: {msg}{reason_str}"
+    except ValueError:
+        return f"HTTP {resp.status_code}: {resp.reason_phrase}"
+
+
+async def _geocode_address_census(
+    client: httpx.AsyncClient, address: str
+) -> dict[str, Any] | None:
+    """Resolve street address to coordinates, state, and congressional district via free US Census Geocoder."""
+    try:
+        resp = await client.get(
+            "https://geocoding.geo.census.gov/geocoder/geographies/onelineaddress",
+            params={
+                "address": address,
+                "benchmark": "Public_AR_Current",
+                "vintage": "Current_Current",
+                "format": "json",
+            },
+        )
+        resp.raise_for_status()
+        matches = (resp.json().get("result") or {}).get("addressMatches") or []
+        if not matches:
+            return None
+        match = matches[0]
+        coords = match.get("coordinates") or {}
+        comps = match.get("addressComponents") or {}
+        geos = match.get("geographies") or {}
+
+        cd_list = geos.get("Congressional Districts") or []
+        district = None
+        if cd_list:
+            cd_entry = cd_list[0]
+            for k, v in cd_entry.items():
+                if k.startswith("CD") and str(v).isdigit():
+                    district = str(int(str(v)))
+                    break
+
+        counties = geos.get("Counties") or []
+        county = counties[0].get("BASENAME") if counties else None
+
+        return {
+            "lat": coords.get("y"),
+            "lng": coords.get("x"),
+            "state": (comps.get("state") or "").upper() or None,
+            "city": comps.get("city"),
+            "county": county,
+            "congressional_district": district,
+            "geocoder": "US Census Geocoder",
+        }
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
+async def _geocode_city_nominatim(
+    client: httpx.AsyncClient, cache: CacheStore, city: str, state: str
+) -> dict[str, Any] | None:
+    """Resolve city + state to coordinates using OpenStreetMap Nominatim (cached 7 days)."""
+    st_upper = state.strip().upper()
+    cache_key = f"{city.casefold().strip()}|{st_upper}"
+
+    async def _load() -> dict[str, Any] | None:
+        try:
+            resp = await client.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={
+                    "city": city,
+                    "state": STATE_FIPS.get(st_upper, ("", st_upper))[1],
+                    "countrycodes": "us",
+                    "format": "jsonv2",
+                    "limit": 1,
+                },
+                headers={"User-Agent": "CivicBrief/2.1 (non-partisan-civic-research)"},
+            )
+            resp.raise_for_status()
+            items = resp.json()
+            if not items:
+                return None
+            return {
+                "lat": float(items[0]["lat"]),
+                "lng": float(items[0]["lon"]),
+                "state": st_upper,
+                "city": city,
+                "county": None,
+                "congressional_district": None,
+                "geocoder": "OpenStreetMap Nominatim",
+            }
+        except (httpx.HTTPError, ValueError, KeyError):
+            return None
+
+    res, _ = await cache.get_or_compute(
+        "geo:city_coords", cache_key, CITIES_TTL_SECONDS, _load, should_cache=bool
+    )
+    return res
+
+
+async def _fetch_district_officials(
+    client: httpx.AsyncClient,
+    cache: CacheStore,
+    state: str | None,
+    district: str | None,
+    lat: float | None,
+    lng: float | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fetch current federal/state representatives and active FEC candidates for a location."""
+    cycle = datetime.date.today().year
+    if cycle % 2 == 1:
+        cycle += 1
+
+    openstates_key = get_secret("OPENSTATES_API_KEY")
+    congress_key = get_secret("CONGRESS_API_KEY")
+    fec_key = get_secret("FEC_API_KEY")
+
+    async def get_openstates_geo() -> list[dict[str, Any]]:
+        if not openstates_key or lat is None or lng is None:
+            return []
+        cache_key = f"{round(lat, 3)}|{round(lng, 3)}"
+
+        async def _load() -> list[dict[str, Any]]:
+            try:
+                resp = await client.get(
+                    "https://v3.openstates.org/people.geo",
+                    params={"lat": lat, "lng": lng},
+                    headers={"X-API-KEY": openstates_key},
+                )
+                resp.raise_for_status()
+                out = []
+                for p in resp.json().get("results", []):
+                    role = p.get("current_role") or {}
+                    title = role.get("title") or "State Legislator"
+                    dist = role.get("district")
+                    cname = p.get("name")
+                    if not cname:
+                        continue
+                    rq = {
+                        "name": cname,
+                        "state": state,
+                        "cycle": cycle,
+                        "office": f"{title} (District {dist})" if dist else title,
+                    }
+                    out.append(
+                        {
+                            "name": cname,
+                            "party": p.get("party"),
+                            "office": rq["office"],
+                            "chamber": role.get("org_classification"),
+                            "district": str(dist) if dist else None,
+                            "source": "Open States",
+                            "url": p.get("openstates_url"),
+                            "research_query": rq if state and len(state) == 2 else None,
+                        }
+                    )
+                return out
+            except (httpx.HTTPError, ValueError):
+                return []
+
+        res, _ = await cache.get_or_compute(
+            "geo:openstates_people", cache_key, RECORDS_TTL_SECONDS, _load, should_cache=bool
+        )
+        return res
+
+    async def get_congress_current() -> list[dict[str, Any]]:
+        if not congress_key or not state:
+            return []
+
+        async def _load_current() -> dict[str, Any]:
+            return await _get_json(
+                client,
+                "Congress.gov",
+                f"https://api.congress.gov/v3/member/{state}",
+                {
+                    "api_key": congress_key,
+                    "currentMember": "true",
+                    "format": "json",
+                    "limit": 250,
+                },
+                congress_key,
+            )
+
+        roster, _ = await cache.get_or_compute(
+            "records:congress_current",
+            state,
+            CONGRESS_STATE_TTL_SECONDS,
+            _load_current,
+            should_cache=lambda v: v.get("status") == "retrieved",
+        )
+        raw = roster.get("raw") or {}
+        out: list[dict[str, Any]] = []
+        for m in raw.get("members", []):
+            m_dist = m.get("district")
+            is_house = m_dist is not None
+            # When exact congressional district is known, keep only Senators + matching House rep.
+            if district and is_house and str(int(m_dist)) != str(district):
+                continue
+            cname = _flip_last_first(m.get("name") or "")
+            if not cname:
+                continue
+            office = (
+                f"U.S. Representative ({state}-{m_dist})"
+                if is_house
+                else f"U.S. Senator ({state})"
+            )
+            bioguide = m.get("bioguideId")
+            out.append(
+                {
+                    "name": cname,
+                    "party": m.get("partyName"),
+                    "office": office,
+                    "chamber": "house" if is_house else "senate",
+                    "district": str(m_dist) if is_house else None,
+                    "source": "Congress.gov",
+                    "url": f"https://www.congress.gov/member/{bioguide}" if bioguide else None,
+                    "research_query": {
+                        "name": cname,
+                        "state": state,
+                        "cycle": cycle,
+                        "office": office,
+                    },
+                }
+            )
+        return out
+
+    async def get_fec_candidates() -> list[dict[str, Any]]:
+        if not fec_key or not state:
+            return []
+        cache_key = f"{state}|{district or ''}|{cycle}"
+
+        async def _load() -> list[dict[str, Any]]:
+            params: dict[str, Any] = {
+                "state": state,
+                "cycle": cycle,
+                "is_active_candidate": "true",
+                "sort": "-receipts",
+                "per_page": 25,
+                "api_key": fec_key,
+            }
+            if district:
+                params["district"] = str(district).zfill(2)
+            try:
+                resp = await client.get(
+                    "https://api.open.fec.gov/v1/candidates/", params=params
+                )
+                resp.raise_for_status()
+                out = []
+                for c in resp.json().get("results", []):
+                    cname = _flip_last_first(c.get("name") or "")
+                    cid = c.get("candidate_id")
+                    office_full = c.get("office_full") or c.get("office") or "Federal Office"
+                    dist = c.get("district")
+                    office_label = (
+                        f"{office_full} ({state}-{dist})"
+                        if dist and dist != "00"
+                        else f"{office_full} ({state})"
+                    )
+                    if not cname:
+                        continue
+                    out.append(
+                        {
+                            "name": cname,
+                            "party": c.get("party_full") or c.get("party"),
+                            "office": office_label,
+                            "district": dist,
+                            "election_years": c.get("election_years", [])[-3:],
+                            "source": "FEC",
+                            "url": f"https://www.fec.gov/data/candidate/{cid}/" if cid else None,
+                            "research_query": {
+                                "name": cname,
+                                "state": state,
+                                "cycle": cycle,
+                                "office": office_label,
+                            },
+                        }
+                    )
+                return out
+            except (httpx.HTTPError, ValueError):
+                return []
+
+        res, _ = await cache.get_or_compute(
+            "geo:fec_candidates", cache_key, RECORDS_TTL_SECONDS, _load, should_cache=bool
+        )
+        return res
+
+    os_reps, cong_reps, fec_cands = await asyncio.gather(
+        get_openstates_geo(), get_congress_current(), get_fec_candidates()
+    )
+    return cong_reps + os_reps, fec_cands
+
+
+async def fetch_ballot(
+    client: httpx.AsyncClient,
+    cache: CacheStore,
+    address: str | None = None,
+    city: str | None = None,
+    state: str | None = None,
+    election_id: str | None = None,
+) -> dict[str, Any]:
+    """Lookup active ballot contests (Google Civic) plus year-round district reps/candidates."""
+    key = get_secret("CIVIC_API_KEY")
+    effective_address = (address or f"{city}, {state}").strip()
+    norm_addr = " ".join(effective_address.split()).casefold()
+    cache_key = f"{norm_addr}|{state or ''}|{election_id or ''}"
+
+    async def _query_voterinfo(eid: str | None) -> tuple[dict[str, Any] | None, str | None]:
+        if not key:
+            return None, "CIVIC_API_KEY not configured."
+        params: dict[str, Any] = {"key": key, "address": effective_address}
+        if eid:
+            params["electionId"] = eid
+        try:
+            resp = await client.get(
+                "https://www.googleapis.com/civicinfo/v2/voterinfo", params=params
+            )
+            if resp.status_code >= 400:
+                return None, _extract_google_error(resp)
+            return resp.json(), None
+        except (httpx.HTTPError, ValueError) as exc:
+            return None, str(exc)
+
+    async def _load() -> dict[str, Any]:
+        # Run Google Civic elections check + location geocoding in parallel.
+        elections_task = fetch_civic_elections(client, cache)
+        geo_task = (
+            _geocode_address_census(client, address)
+            if address
+            else _geocode_city_nominatim(client, cache, city or "", state or "")
+        )
+        elections_res, geo = await asyncio.gather(elections_task, geo_task)
+
+        # Try Google Civic voterinfo using explicit electionId or auto-detected active election.
+        civic_data, civic_err = await _query_voterinfo(election_id)
+        if civic_data is None and not election_id and elections_res.get("elections"):
+            first_eid = str(elections_res["elections"][0]["id"])
+            civic_data, retry_err = await _query_voterinfo(first_eid)
+            if civic_data is not None:
+                civic_err = None
+            elif retry_err:
+                civic_err = retry_err
+
+        parsed = (
+            _parse_ballot_response(civic_data)
+            if civic_data is not None
+            else {
+                "election": {},
+                "state": None,
+                "candidate_contests": [],
+                "referendums": [],
+                "contests": [],
+                "other_elections": [],
+            }
+        )
+
+        resolved_state = parsed.get("state") or (geo or {}).get("state") or (state.upper() if state else None)
+        district = (geo or {}).get("congressional_district")
+        lat = (geo or {}).get("lat")
+        lng = (geo or {}).get("lng")
+
+        reps, fec_cands = await _fetch_district_officials(
+            client, cache, resolved_state, district, lat, lng
+        )
+
+        if not key:
+            civic_status = "not_configured"
+        elif civic_data is not None and (parsed["candidate_contests"] or parsed["referendums"]):
+            civic_status = "ok"
+        elif civic_data is not None:
+            civic_status = "no_contests"
+        else:
+            civic_status = "no_active_election" if "Election" in (civic_err or "") else "error"
+
+        notice = (
+            "Provider ballot information may be incomplete; confirm with your official election office."
+            if civic_status == "ok"
+            else (
+                "Google Civic voterinfo currently has no active election ballot for this location "
+                "(Google Civic only returns ballot contests shortly before an election). "
+                "Showing current federal/state representatives and active FEC filings instead."
+            )
+        )
+
+        return {
+            **parsed,
+            "state": resolved_state,
+            "civic_status": civic_status,
+            "civic_error": civic_err,
+            "available_elections": elections_res.get("elections", []),
+            "location_info": geo,
+            "current_representatives": reps,
+            "federal_candidates": fec_cands,
+            "official_url": "https://www.usa.gov/state-election-office",
+            "notice": notice,
+        }
+
+    # Memory-only cache with hashed key ensures street addresses are never written to disk.
+    result, cached = await cache.get_or_compute(
+        "ballot:v2",
+        cache_key,
+        BALLOT_TTL_SECONDS,
+        _load,
+        memory_only=True,
+        should_cache=lambda v: bool(
+            v.get("contests") or v.get("current_representatives") or v.get("federal_candidates")
+        ),
+    )
+    return {**result, "cached": cached}
+
+
+# --- SSRF-safe public speech transcript fetcher ---
+
+
+class _ReadableHTMLParser(HTMLParser):
+    _SKIP_TAGS = {"script", "style", "noscript", "svg", "nav", "footer", "header"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0 and tag.lower() in {"p", "br", "li", "h1", "h2", "h3", "div"}:
+            self._chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data.strip():
+            self._chunks.append(data)
+
+    def get_text(self) -> str:
+        raw = " ".join(self._chunks)
+        return re.sub(r"[ \t]+", " ", re.sub(r"\n{3,}", "\n\n", raw)).strip()
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+async def _validate_public_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("URL must use http or https with a valid hostname.")
+    if parsed.hostname.casefold() in {"localhost", "metadata.google.internal"}:
+        raise ValueError("Disallowed target host.")
+
+    infos = await asyncio.to_thread(
+        socket.getaddrinfo, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+    )
+    if not infos:
+        raise ValueError("Could not resolve host.")
+    for info in infos:
+        ip_str = info[4][0]
+        if not _is_public_ip(ip_str):
+            raise ValueError("Target URL resolves to a non-public IP address.")
+
+
+async def fetch_speech_text(client: httpx.AsyncClient, url: str) -> str:
+    """Fetch a public speech webpage or plain-text transcript with SSRF and size protections."""
+    current_url = url
+    for _ in range(4):
+        await _validate_public_url(current_url)
+        async with client.stream(
+            "GET",
+            current_url,
+            follow_redirects=False,
+            headers={"User-Agent": "CivicBrief/2.0 (+https://localhost)"},
+        ) as resp:
+            if resp.is_redirect:
+                location = resp.headers.get("location")
+                if not location:
+                    raise ValueError("Redirect missing location header.")
+                current_url = urljoin(current_url, location)
+                continue
+            resp.raise_for_status()
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) >= MAX_SPEECH_HTML_BYTES:
+                    break
+            content = bytes(buf[:MAX_SPEECH_HTML_BYTES])
+            ctype = (resp.headers.get("content-type") or "").casefold()
+            encoding = resp.encoding or "utf-8"
+
+        text = content.decode(encoding, errors="replace")
+        if "text/plain" in ctype:
+            return text[:MAX_SPEECH_TEXT_CHARS]
+        parser = _ReadableHTMLParser()
+        parser.feed(text)
+        extracted = parser.get_text()
+        if len(extracted) < 50:
+            raise ValueError("Could not extract sufficient speech text from URL.")
+        return extracted[:MAX_SPEECH_TEXT_CHARS]
+    raise ValueError("Too many redirects while fetching speech URL.")
