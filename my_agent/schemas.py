@@ -134,6 +134,47 @@ class TranslationBatch(BaseModel):
     )
 
 
+# --- Adapted Civic Records & Assistant Schemas ---
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=20_000)
+
+
+class CivicAssistantRequest(BaseModel):
+    """Question for the tool-using civic records & legislative assistant."""
+
+    question: str = Field(min_length=2, max_length=5_000)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=20)
+    target_language: str | None = Field(default=None, pattern=r"^[a-z]{2}(-[A-Z]{2})?$")
+
+
+class FederalBillQuery(BaseModel):
+    congress: int = Field(ge=93, le=200, default=119)
+    bill_type: Literal["hr", "s", "hjres", "sjres", "hconres", "sconres", "hres", "sres"] = "hr"
+    number: int = Field(ge=1)
+    include_text: bool = True
+
+
+class FederalRegisterQuery(BaseModel):
+    term: str = Field(min_length=2, max_length=200)
+    document_type: Literal["", "RULE", "PRORULE", "NOTICE", "PRESDOCU"] = ""
+    limit: int = Field(default=5, ge=1, le=20)
+
+
+class GovInfoQuery(BaseModel):
+    collection: str = Field(default="BILLS", min_length=2, max_length=20)
+    days: int = Field(default=7, ge=1, le=365)
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+class StateBillsQuery(BaseModel):
+    state: str = Field(pattern=r"^[A-Za-z]{2}$")
+    query: str = Field(min_length=2, max_length=200)
+    limit: int = Field(default=5, ge=1, le=20)
+
+
 # --- Structured LLM Output Schemas ---
 
 
