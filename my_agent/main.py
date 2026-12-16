@@ -71,6 +71,16 @@ async def compare(q: ComparisonRequest, request: Request) -> dict[str, Any]:
     return await _call(_service(request).compare_politicians(q))
 
 
+@app.get("/api/elections")
+async def elections(request: Request) -> dict[str, Any]:
+    return await _call(_service(request).list_elections())
+
+
+@app.get("/api/cities/{state}")
+async def cities(state: str, request: Request) -> dict[str, Any]:
+    return {"state": state.upper(), "cities": await _call(_service(request).list_state_cities(state))}
+
+
 @app.post("/api/ballot")
 async def ballot(q: BallotQuery, request: Request) -> dict[str, Any]:
     return await _call(_service(request).ballot_lookup(q))
