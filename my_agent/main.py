@@ -7,15 +7,36 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 
-from schemas import (
-    BallotQuery,
-    ComparisonRequest,
-    CurrentEventViewsQuery,
-    ResearchQuery,
-    SpeechSummarizeRequest,
-    TranslationRequest,
-)
-from service import CivicService, ServiceError
+if __package__:
+    from .schemas import (
+        BallotQuery,
+        CivicAssistantRequest,
+        ComparisonRequest,
+        CurrentEventViewsQuery,
+        FederalBillQuery,
+        FederalRegisterQuery,
+        GovInfoQuery,
+        ResearchQuery,
+        SpeechSummarizeRequest,
+        StateBillsQuery,
+        TranslationRequest,
+    )
+    from .service import CivicService, ServiceError
+else:
+    from schemas import (
+        BallotQuery,
+        CivicAssistantRequest,
+        ComparisonRequest,
+        CurrentEventViewsQuery,
+        FederalBillQuery,
+        FederalRegisterQuery,
+        GovInfoQuery,
+        ResearchQuery,
+        SpeechSummarizeRequest,
+        StateBillsQuery,
+        TranslationRequest,
+    )
+    from service import CivicService, ServiceError
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -32,7 +53,7 @@ async def lifespan(app: FastAPI):
         await service.shutdown()
 
 
-app = FastAPI(title="CivicBrief", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="CivicBrief", version="2.2.0", lifespan=lifespan)
 
 
 def _service(request: Request) -> CivicService:
@@ -89,6 +110,36 @@ async def ballot(q: BallotQuery, request: Request) -> dict[str, Any]:
 @app.post("/api/translate")
 async def translate(q: TranslationRequest, request: Request) -> dict[str, Any]:
     return await _call(_service(request).translate_text(q))
+
+
+@app.post("/api/ask")
+async def ask_civic(q: CivicAssistantRequest, request: Request) -> dict[str, Any]:
+    return await _call(_service(request).ask_civic_assistant(q))
+
+
+@app.post("/api/bills/federal")
+async def federal_bill(q: FederalBillQuery, request: Request) -> dict[str, Any]:
+    return await _call(_service(request).lookup_federal_bill(q))
+
+
+@app.post("/api/bills/state")
+async def state_bills(q: StateBillsQuery, request: Request) -> dict[str, Any]:
+    return await _call(_service(request).search_state_legislation(q))
+
+
+@app.post("/api/regulations")
+async def regulations(q: FederalRegisterQuery, request: Request) -> dict[str, Any]:
+    return await _call(_service(request).search_regulations(q))
+
+
+@app.post("/api/govinfo")
+async def govinfo(q: GovInfoQuery, request: Request) -> dict[str, Any]:
+    return await _call(_service(request).list_govinfo(q))
+
+
+@app.get("/api/fec/finances")
+async def fec_finances(name: str, request: Request) -> dict[str, Any]:
+    return await _call(_service(request).lookup_fec_finances(name))
 
 
 if STATIC_DIR.is_dir():
