@@ -11,8 +11,12 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from cache import CacheStore
-from config import get_secret
+if __package__:
+    from .cache import CacheStore
+    from .config import get_secret
+else:
+    from cache import CacheStore
+    from config import get_secret
 
 RECORDS_TTL_SECONDS = 6 * 3600
 CONGRESS_STATE_TTL_SECONDS = 24 * 3600
