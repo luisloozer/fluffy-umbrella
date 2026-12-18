@@ -662,19 +662,63 @@ with tab_speech:
         st_col2.markdown("<br>", unsafe_allow_html=True)
         if st_col2.button("List Candidates in State", type="primary", key="list_state_cands_btn"):
             with st.spinner(f"Loading candidates in {STATE_FIPS[chosen_sp_state][1]}..."):
-                st.session_state["speech_state_candidates"] = run_async(
-                    service.list_state_candidates(chosen_sp_state)
-                )
-                st.session_state["speech_research_result"] = None
+                raw_state_cands = run_async(service.list_state_candidates(chosen_sp_state))
+            if raw_state_cands.get("candidates"):
+                with st.spinner("Checking which candidates have speech data across APIs..."):
+                    avail = run_async(
+                        service.filter_candidates_with_speeches(raw_state_cands["candidates"])
+                    )
+                raw_state_cands["speech_availability"] = avail
+            st.session_state["speech_state_candidates"] = raw_state_cands
+            st.session_state["speech_research_result"] = None
+
+        only_with_speeches = st.checkbox(
+            "Only display candidates with available speech data",
+            value=True,
+            key="speech_only_with_data",
+            help="Checks GovInfo, Congress.gov, Internet Archive, Federal Register, and Wikisource and hides candidates with no matching speeches.",
+        )
 
         state_cands_data = st.session_state.get("speech_state_candidates")
         if state_cands_data:
             all_state_cands = state_cands_data.get("candidates") or []
             st_label = state_cands_data.get("state_name") or state_cands_data.get("state", "")
             sources_str = ", ".join(state_cands_data.get("sources_used") or []) or "none"
-            st.caption(f"{len(all_state_cands)} candidates/officials found in {st_label} (Sources: {sources_str})")
 
-            if all_state_cands:
+            avail = state_cands_data.get("speech_availability")
+            if only_with_speeches and all_state_cands and avail is None:
+                with st.spinner("Checking which candidates have speech data across APIs..."):
+                    avail = run_async(service.filter_candidates_with_speeches(all_state_cands))
+                state_cands_data["speech_availability"] = avail
+
+            if only_with_speeches and avail is not None:
+                candidate_pool = avail.get("candidates") or []
+                active_apis = ", ".join(avail.get("active_speech_apis") or [])
+                st.caption(
+                    f"{len(candidate_pool)} of {len(all_state_cands)} candidates in {st_label} have speech data "
+                    f"({avail.get('hidden_count', 0)} hidden · Checked {avail.get('checked_count', 0)} via: {active_apis}; "
+                    f"Candidate sources: {sources_str})"
+                )
+                if avail.get("insufficient_data"):
+                    missing_govinfo = (
+                        " Configure `GOVINFO_API_KEY` for full Congressional Record (`CREC`) floor-speech search."
+                        if not status.get("govinfo_configured")
+                        else ""
+                    )
+                    st.warning(
+                        f"Insufficient speech data for most candidates in {st_label}: only "
+                        f"{len(candidate_pool)} of {avail.get('checked_count', 0)} checked candidates had speeches in "
+                        f"current APIs ({active_apis}).{missing_govinfo} "
+                        "State legislators and local/challenger candidates often lack coverage in federal archives—"
+                        "to expand coverage, consider approving a dedicated speech/statement API such as "
+                        "**Project Vote Smart**, **Factba.se**, or **C-SPAN Archives**, or uncheck the filter above "
+                        "to try AI web search per candidate."
+                    )
+            else:
+                candidate_pool = all_state_cands
+                st.caption(f"{len(all_state_cands)} candidates/officials found in {st_label} (Sources: {sources_str})")
+
+            if candidate_pool:
                 filter_text = st.text_input(
                     "Filter candidate list by name, party, or office",
                     placeholder="e.g. Senator, Democrat, Smith...",
@@ -683,16 +727,20 @@ with tab_speech:
                 needle = filter_text.strip().casefold()
                 visible_cands = [
                     c
-                    for c in all_state_cands
+                    for c in candidate_pool
                     if not needle
                     or needle in (c.get("name") or "").casefold()
                     or needle in (c.get("party") or "").casefold()
                     or needle in (c.get("office") or "").casefold()
                 ]
-                st.caption(f"Showing {len(visible_cands)} of {len(all_state_cands)} in {st_label}")
+                st.caption(f"Showing {len(visible_cands)} of {len(candidate_pool)} in {st_label}")
                 with st.expander(f"Candidates in {st_label} ({len(visible_cands)})", expanded=True):
                     for ci, cand in enumerate(visible_cands):
-                        sub = f"{cand.get('office', '')} · Source: {cand.get('source', '')}".strip(" ·")
+                        speech_badge = ""
+                        if cand.get("speech_count"):
+                            sp_srcs = ", ".join(cand.get("speech_sources") or [])
+                            speech_badge = f" · 🎙️ {cand['speech_count']} speech matches ({sp_srcs})"
+                        sub = f"{cand.get('office', '')} · Source: {cand.get('source', '')}{speech_badge}".strip(" ·")
                         _render_person_action_row(
                             cand["name"],
                             cand.get("party"),
@@ -702,10 +750,15 @@ with tab_speech:
                             f"sp_state_{state_cands_data.get('state', '')}_{ci}",
                             from_ballot=False,
                         )
-            else:
+            elif not all_state_cands:
                 st.info(
                     f"No candidates returned for {st_label}. Configure `FEC_API_KEY`, "
                     "`CONGRESS_API_KEY`, `OPENSTATES_API_KEY`, or `GOOGLE_API_KEY`."
+                )
+            else:
+                st.info(
+                    f"No candidates in {st_label} had speeches in the current speech APIs. "
+                    "Uncheck **Only display candidates with available speech data** above to view all candidates or use the name form below."
                 )
 
         st.divider()
