@@ -60,9 +60,20 @@ class SpeechSummarizeRequest(BaseModel):
         description="When true, falls back to grounded web search if the speech URL cannot be scraped.",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_empty_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            cleaned = dict(data)
+            for k in ("text", "speech_url", "speaker", "title", "date"):
+                if cleaned.get(k) == "":
+                    cleaned[k] = None
+            return cleaned
+        return data
+
     @model_validator(mode="after")
     def require_text_or_url(self) -> SpeechSummarizeRequest:
-        if not self.text and not self.speech_url:
+        if not self.text and not self.speech_url and not (self.allow_search_fallback and self.speaker and self.title):
             raise ValueError("Provide either speech 'text' or 'speech_url'.")
         return self
 
