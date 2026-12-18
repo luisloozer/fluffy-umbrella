@@ -32,7 +32,7 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_runtime(runtime_version: str = "2026-12-18-v3") -> tuple[AsyncLoopRunner, CivicService]:
+def get_runtime(runtime_version: str = "2026-12-18-v5") -> tuple[AsyncLoopRunner, CivicService]:
     runner = AsyncLoopRunner()
     service = CivicService()
     runner.run(service.startup())
@@ -245,6 +245,17 @@ def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str,
     st.markdown("### Broad Summary Overview" if is_broad else "### Overview")
     st.write(summary.get("overview", ""))
 
+    if summary.get("claims_and_quotes"):
+        st.markdown("### Main Claims & Quotes")
+        for item in summary["claims_and_quotes"]:
+            st.markdown(f"- `{item['kind']}` **{item['claim']}**")
+            if item.get("quote"):
+                st.caption(f"Quote: “{item['quote']}”")
+            if item.get("verification_context"):
+                ctx = item["verification_context"]
+                url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
+                st.markdown(f"  - Context: {ctx}{url}")
+
     if summary.get("current_event_views"):
         st.markdown("### Highlighted Views on Current Events")
         for view in summary["current_event_views"]:
@@ -264,17 +275,6 @@ def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str,
         st.markdown("**Consistency & Shifts Across Speeches**")
         for item in summary["evolution_or_consistency"]:
             st.markdown(f"- {item}")
-
-    if summary.get("claims_and_quotes"):
-        st.markdown("### Key Claims & Quotes")
-        for item in summary["claims_and_quotes"]:
-            st.markdown(f"- `{item['kind']}` **{item['claim']}**")
-            if item.get("quote"):
-                st.caption(f"Quote: “{item['quote']}”")
-            if item.get("verification_context"):
-                ctx = item["verification_context"]
-                url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
-                st.markdown(f"  - Context: {ctx}{url}")
 
     if is_broad and summary.get("speeches_covered"):
         with st.expander(f"Speeches Included ({len(summary['speeches_covered'])}, most recent first)", expanded=False):
@@ -328,7 +328,16 @@ def _build_metadata_fallback_summary(
         "main_themes": highlights[:8],
         "policy_proposals": [],
         "evolution_or_consistency": [],
-        "claims_and_quotes": [],
+        "claims_and_quotes": [
+            {
+                "claim": h,
+                "kind": "verifiable_fact_claim",
+                "quote": None,
+                "verification_context": None,
+                "source_url": None,
+            }
+            for h in highlights[:5]
+        ],
         "omissions_and_caveats": [
             f"AI synthesis unavailable ({reason}); showing retrieved speech/essay records directly."
         ],
@@ -458,7 +467,12 @@ def _render_politician_speech_panel(key_ns: str, active_lang: str) -> None:
                 st.session_state["speech_tab_error"] = None
                 st.rerun()
             except Exception as exc:
-                st.error(f"Could not regenerate broad summary: {_format_ui_error(exc)}")
+                reason = _format_ui_error(exc)
+                st.warning(f"Broad AI synthesis unavailable ({reason}). Showing retrieved speech/essay records.")
+                st.session_state["politician_speech_output"] = {
+                    "is_broad": True,
+                    "summary": _build_metadata_fallback_summary(speaker, speeches, reason),
+                }
     else:
         st.caption("Ordered chronologically from most recent to oldest:")
         labels = []
