@@ -1157,7 +1157,8 @@ class CivicService:
         cache_key = f"{q.model_dump_json()}|{','.join(s.url for s in speeches)}"
 
         def _fulltext_priority(item: SpeechCandidateItem) -> int:
-            if item.full_text and len(item.full_text) >= 100:
+            ft = getattr(item, "full_text", None)
+            if ft and len(ft) >= 100:
                 return 0
             u = (item.url or "").casefold()
             if not u or "news.google.com/rss/articles/" in u:
@@ -1169,12 +1170,13 @@ class CivicService:
             return 3
 
         async def _fetch_one(item: SpeechCandidateItem) -> dict[str, str] | None:
-            if item.full_text and len(item.full_text.strip()) >= 80:
+            ft = getattr(item, "full_text", None)
+            if ft and len(ft.strip()) >= 80:
                 return {
                     "title": item.title,
                     "date": item.date,
                     "url": item.url,
-                    "full_text": item.full_text[:18000],
+                    "full_text": ft[:18000],
                 }
             url = (item.url or "").strip()
             if not url or "news.google.com/rss/articles/" in url.casefold():
