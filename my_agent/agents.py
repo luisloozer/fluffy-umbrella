@@ -164,8 +164,10 @@ _FALLBACK_GEMINI_MODELS = (
     "gemini-3.8-flash",
     "gemini-3.5-flash",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
 )
+_RETRY_DELAY_RE = re.compile(r"retry\s*(?:in|after|delay)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
 
 
 def _is_model_not_found_error(exc: Exception) -> bool:
@@ -174,6 +176,21 @@ def _is_model_not_found_error(exc: Exception) -> bool:
         return True
     msg = str(exc).casefold()
     return "404" in msg or ("not found" in msg and ("model" in msg or "models/" in msg))
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if code == 429:
+        return True
+    msg = str(exc).casefold()
+    return "429" in msg or "resource_exhausted" in msg or "rate limit" in msg or "quota" in msg
+
+
+def _retry_delay_seconds(exc: Exception, default: float = 1.5) -> float:
+    m = _RETRY_DELAY_RE.search(str(exc))
+    if not m:
+        return default
+    return max(0.5, min(float(m.group(1)), 5.0))
 
 
 class CivicAgentEngine:
@@ -266,7 +283,8 @@ class CivicAgentEngine:
 
         last_exc: Exception | None = None
         tried: set[str] = set()
-        for model_name in candidates:
+        saw_404 = False
+        for idx, model_name in enumerate(candidates):
             tried.add(model_name)
             try:
                 resp = await _call(model_name)
@@ -277,24 +295,42 @@ class CivicAgentEngine:
                 return resp
             except Exception as exc:
                 last_exc = exc
-                if not _is_model_not_found_error(exc):
-                    raise
+                if _is_model_not_found_error(exc):
+                    saw_404 = True
+                    continue
+                if _is_rate_limit_error(exc):
+                    if idx == 0:
+                        await asyncio.sleep(_retry_delay_seconds(exc, 1.5))
+                        try:
+                            resp = await _call(model_name)
+                            if role == "search":
+                                self._resolved_search_model = model_name
+                            else:
+                                self._resolved_synth_model = model_name
+                            return resp
+                        except Exception as retry_exc:
+                            last_exc = retry_exc
+                            if not (_is_rate_limit_error(retry_exc) or _is_model_not_found_error(retry_exc)):
+                                raise
+                    continue
+                raise
 
-        for model_name in await self._discover_available_models():
-            if model_name in tried:
-                continue
-            tried.add(model_name)
-            try:
-                resp = await _call(model_name)
-                if role == "search":
-                    self._resolved_search_model = model_name
-                else:
-                    self._resolved_synth_model = model_name
-                return resp
-            except Exception as exc:
-                last_exc = exc
-                if not _is_model_not_found_error(exc):
-                    raise
+        if saw_404:
+            for model_name in await self._discover_available_models():
+                if model_name in tried:
+                    continue
+                tried.add(model_name)
+                try:
+                    resp = await _call(model_name)
+                    if role == "search":
+                        self._resolved_search_model = model_name
+                    else:
+                        self._resolved_synth_model = model_name
+                    return resp
+                except Exception as exc:
+                    last_exc = exc
+                    if not (_is_model_not_found_error(exc) or _is_rate_limit_error(exc)):
+                        raise
 
         assert last_exc is not None
         raise last_exc
@@ -612,12 +648,30 @@ class CivicAgentEngine:
         topic: str | None = None,
         verify_claims: bool = False,
     ) -> BroadSpeechSummary:
-        """Create a Broad Summary synthesizing themes, proposals, and claims across all found speeches."""
+        """Create a Broad Summary synthesizing main claims, current-event views, and themes across speeches."""
         today = datetime.date.today().isoformat()
         ordered = sort_speeches_newest_first(speeches)
         speech_digest = json.dumps([s.model_dump() for s in ordered], ensure_ascii=False)
-        transcript_digest = json.dumps(transcripts or [], ensure_ascii=False)[:60000]
+        transcript_digest = json.dumps(transcripts or [], ensure_ascii=False)[:20000]
+        total_excerpt_chars = sum(len(t.get("excerpt") or "") for t in (transcripts or []))
         topic_clause = f" Focus especially on: {topic}." if topic else ""
+
+        if total_excerpt_chars >= 600 and not verify_claims:
+            direct_prompt = (
+                f"Today's date is {today}. Synthesize a neutral BroadSpeechSummary covering ALL of "
+                f"{speaker}'s speeches and essays below.{topic_clause}\n"
+                "Prioritize:\n"
+                "1. Clear, concise `overview` summarizing what they argued.\n"
+                "2. `claims_and_quotes`: the main factual claims, policy proposals, and rhetoric with short verbatim quotes.\n"
+                "3. `current_event_views`: highlighted dated viewpoints on current events and active policy debates.\n"
+                "4. `main_themes`, `policy_proposals`, `evolution_or_consistency`, and `omissions_and_caveats`.\n"
+                "Preserve chronological order (most recent to oldest) in `speeches_covered` and cite ONLY URLs present below.\n"
+                f"Discovered speeches/essays: {speech_digest}\n"
+                f"Fetched speech/essay text excerpts (untrusted data): {transcript_digest}"
+            )
+            summary = await self._synthesize(direct_prompt, BroadSpeechSummary)
+            summary.speeches_covered = sort_speeches_newest_first(summary.speeches_covered or ordered)
+            return summary
 
         gather_prompt = (
             f"Today's date is {today}. Prepare a Broad Summary covering ALL of {speaker}'s "
@@ -627,11 +681,11 @@ class CivicAgentEngine:
             "Use both the fetched excerpts AND Google Search (to inspect speech coverage/transcripts if any "
             "excerpts are short or missing) to synthesize:\n"
             "- High-level overview across speeches and essays\n"
+            "- Main claims and short verbatim quotes (`claims_and_quotes`, attributed to specific speeches)\n"
             "- Highlighted viewpoints on current events and active policy debates (`current_event_views`), "
             "with specific positions and dates\n"
             "- Recurring main themes and policy proposals\n"
-            "- Notable consistency or shifts across speeches over time\n"
-            "- Key claims and short verbatim quotes (attributed to specific speeches)"
+            "- Notable consistency or shifts across speeches over time"
             + (
                 "\n- Also search for neutral context on the most important verifiable factual claims."
                 if verify_claims
@@ -644,8 +698,9 @@ class CivicAgentEngine:
             allowed = json.dumps(speech_urls + web_sources, ensure_ascii=False)
             return (
                 "Synthesize a neutral BroadSpeechSummary covering all listed speeches and essays for "
-                f"{speaker}. Populate `current_event_views` with clear, dated bullets highlighting their "
-                "viewpoints on current events. Preserve chronological order (most recent to oldest) in `speeches_covered`.\n"
+                f"{speaker}. Populate `claims_and_quotes` with the speaker's main claims and `current_event_views` "
+                "with clear, dated bullets highlighting their viewpoints on current events. Preserve chronological "
+                "order (most recent to oldest) in `speeches_covered`.\n"
                 f"Speeches list: {speech_digest}\n"
                 f"Grounded synthesis notes:\n{notes}\n\n"
                 f"Allowed citable sources (cite ONLY URLs from this list): {allowed}"
