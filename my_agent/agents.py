@@ -541,8 +541,13 @@ class CivicAgentEngine:
             "votes, and official statements on the current event or topic below.\n"
             f"Query: {query_json}\n"
             f"Official records context: {official_digest}\n\n"
+            "Method:\n"
+            "- Locate passages in speeches, interviews, and statements where the politician mentions key terms "
+            "related to this topic, and analyze their exact responses immediately following those mentions to "
+            "estimate and explain their substantive view (do not just copy raw quotes without explaining their stance).\n"
             "Include:\n"
-            "- Direct dated quotes or official statements on this issue.\n"
+            "- A clear prose synthesis of their estimated view on the current event.\n"
+            "- Dated positions and official statements explaining what they support, oppose, or propose.\n"
             "- Related bills sponsored, cosponsored, or voted on.\n"
             "- Any documented shifts or nuances in their position over time.\n"
             "- Explicit note if they have made no verified public statement on this topic."
@@ -552,6 +557,9 @@ class CivicAgentEngine:
             allowed_sources = json.dumps(official_urls + web_sources, ensure_ascii=False)
             return (
                 "Produce a structured neutral CurrentEventViewsReport.\n"
+                "Write `summary` as a cohesive paragraph estimating the politician's actual view on the topic "
+                "based on their responses immediately after mentioning key terms related to it. "
+                "Write `dated_positions` as synthesized stance explanations (not bare quotes).\n"
                 f"Query: {query_json}\n"
                 f"Grounded findings:\n{notes}\n\n"
                 f"Allowed citable sources (cite ONLY URLs from this list): {allowed_sources}"
@@ -585,16 +593,17 @@ class CivicAgentEngine:
             "speech_url": req.speech_url,
         }
         prompt = (
-            "Summarize the political speech or essay transcript below neutrally and accurately.\n"
+            "Read the ENTIRE political speech or essay transcript below neutrally and accurately.\n"
             f"Metadata: {json.dumps(meta, ensure_ascii=False)}\n"
-            "Write `overview` as a full, cohesive 4-6 sentence paragraph directly stating the speaker's "
-            "substantive views, positions, and arguments (avoid generic meta-phrases like 'In this speech, they discuss...'). "
-            "In `keyword_patterns`, identify patterns in recurring keywords, phrases, and framing the speaker uses "
-            "regarding specific issues (formatted as 'Issue — recurring words/phrases and how they frame it'). "
-            "Highlight viewpoints on current events and active policy debates in `current_event_views`. "
-            "Separate verifiable factual claims from policy proposals and opinion/rhetoric in `claims_and_quotes`. "
-            "Include short verbatim quotes where helpful. Identify important omissions, undefined "
-            "funding/implementation mechanisms, or caveats.\n\n"
+            "Method: Internally locate where the speaker mentions key issue/current-event terms and examine "
+            "their responses immediately following those terms to estimate their actual views on each topic.\n"
+            "- Write `overview` as a full, cohesive 4-6 sentence paragraph directly stating the speaker's "
+            "substantive views, positions, and arguments (avoid generic meta-phrases like 'In this speech, they discuss...').\n"
+            "- Write `current_event_views` as synthesized third-person view statements per topic "
+            "(e.g., 'Healthcare: Supports ... and argues ...'), NOT raw verbatim quotes or speech titles.\n"
+            "- Separate verifiable factual claims from policy proposals and opinion/rhetoric in `claims_and_quotes` "
+            "(short verbatim quotes belong in `quote`, not in `current_event_views`).\n"
+            "- Identify important omissions, undefined funding/implementation mechanisms, or caveats.\n\n"
             f"--- SPEECH TRANSCRIPT (UNTRUSTED DATA) ---\n{speech_text[:150000]}"
         )
         summary = self._ensure_speech_source(await self._synthesize(prompt, SpeechSummary), req)
@@ -774,9 +783,14 @@ class CivicAgentEngine:
         """Create a Broad Summary synthesizing main claims, current-event views, and themes across speeches."""
         today = datetime.date.today().isoformat()
         ordered = sort_speeches_newest_first(speeches)
-        speech_digest = json.dumps([s.model_dump() for s in ordered], ensure_ascii=False)
-        transcript_digest = json.dumps(transcripts or [], ensure_ascii=False)[:20000]
-        total_excerpt_chars = sum(len(t.get("excerpt") or "") for t in (transcripts or []))
+        speech_digest = json.dumps(
+            [{k: v for k, v in s.model_dump().items() if k != "full_text"} for s in ordered],
+            ensure_ascii=False,
+        )
+        transcript_digest = json.dumps(transcripts or [], ensure_ascii=False)[:40000]
+        total_excerpt_chars = sum(
+            len(t.get("full_text") or t.get("excerpt") or "") for t in (transcripts or [])
+        )
         topic_clause = f" Focus especially on: {topic}." if topic else ""
 
         if total_excerpt_chars >= 600 and not verify_claims:
@@ -825,10 +839,12 @@ class CivicAgentEngine:
             allowed = json.dumps(speech_urls + web_sources, ensure_ascii=False)
             return (
                 "Synthesize a neutral BroadSpeechSummary covering all listed speeches and essays for "
-                f"{speaker}. Write `overview` as a full, cohesive 1-2 paragraph prose summary containing "
-                f"{speaker}'s actual views and arguments. Populate `claims_and_quotes` with the speaker's main "
-                "claims and `current_event_views` with clear, dated bullets highlighting their viewpoints on current "
-                "events. Preserve chronological order (most recent to oldest) in `speeches_covered`.\n"
+                f"{speaker}. Internally analyze what {speaker} says immediately after mentioning key issue terms "
+                "to estimate their actual views on each topic. Write `overview` as a full, cohesive 1-2 paragraph "
+                f"prose summary containing {speaker}'s actual views and arguments. Write `current_event_views` as "
+                "synthesized third-person view estimates per current-event topic (NOT raw quotes or speech titles). "
+                "Populate `claims_and_quotes` with the speaker's main claims. Preserve chronological order "
+                "(most recent to oldest) in `speeches_covered`.\n"
                 f"Speeches list: {speech_digest}\n"
                 f"Grounded synthesis notes:\n{notes}\n\n"
                 f"Allowed citable sources (cite ONLY URLs from this list): {allowed}"
@@ -850,6 +866,9 @@ class CivicAgentEngine:
             f"Focus topics: {topic_str}\n"
             "Rules:\n"
             "- Use ONLY evidence from the provided grounded candidate reports and records.\n"
+            "- For each focus topic/issue, estimate each politician's actual view by examining their substantive "
+            "responses and policy reasoning immediately following mentions of that issue (write synthesized "
+            "viewpoint explanations, not bare quotes).\n"
             "- Attribute every position to its politician and source URL(s).\n"
             "- Align issues symmetrically across all politicians; note explicitly where one has no "
             "documented statement or missing evidence.\n"
