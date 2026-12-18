@@ -26,6 +26,8 @@ from schemas import (
     SpeechSearchRequest,
     SpeechSummary,
     StateBillsQuery,
+    StateCandidateItem,
+    StateCandidateList,
     TranslationBatch,
 )
 from service import CivicService
@@ -142,13 +144,13 @@ class MergedCompatibilityTests(unittest.TestCase):
             self.assertIn("CONGRESS_API_KEY", res["info"]["message"])
 
     def test_free_translator_tools_and_fallback(self) -> None:
-        from translator_tools import list_translation_languages, translate_text
+        from translater_tools import list_translation_languages, translate_text
 
         langs = list_translation_languages()
         self.assertEqual(langs["status"], "success")
         self.assertTrue(any(x["code"] == "es" for x in langs["languages"]))
 
-        with patch("translator_tools._translate_cached", return_value=("Hola", "MyMemory (free public API)")):
+        with patch("translater_tools._translate_cached", return_value=("Hola", "MyMemory (free public API)")):
             res = translate_text("Hello", "es")
             self.assertEqual(res["status"], "success")
             self.assertEqual(res["translation"], "Hola")
@@ -237,6 +239,41 @@ class MergedCompatibilityTests(unittest.TestCase):
             res = asyncio.run(_run())
             self.assertTrue(res.get("fallback_used"))
             self.assertEqual(res["summary"]["overview"], "Grounded search fallback summary.")
+
+    def test_state_candidates_listing_and_fallback(self) -> None:
+        import asyncio
+
+        fallback_cands = StateCandidateList(
+            state="VT",
+            candidates=[
+                StateCandidateItem(name="Bernie Sanders", party="Independent", office="U.S. Senator (VT)"),
+                StateCandidateItem(name="Peter Welch", party="Democratic", office="U.S. Senator (VT)"),
+            ],
+        )
+        fake_client = _FakeGenAIClient([
+            SimpleNamespace(text="notes", candidates=[]),
+            SimpleNamespace(parsed=fallback_cands),
+        ])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = CivicService(db_path=Path(tmpdir) / "test.db")
+
+            async def _run() -> dict:
+                await svc.startup()
+                svc.engine = CivicAgentEngine(fake_client)  # type: ignore[arg-type]
+                try:
+                    with patch(
+                        "service.fetch_state_candidates",
+                        return_value={"state": "VT", "state_name": "Vermont", "candidates": [], "sources_used": []},
+                    ):
+                        return await svc.list_state_candidates("vt")
+                finally:
+                    await svc.shutdown()
+
+            res = asyncio.run(_run())
+            self.assertEqual(res["state"], "VT")
+            self.assertEqual([c["name"] for c in res["candidates"]], ["Bernie Sanders", "Peter Welch"])
+            self.assertTrue(all("research_query" in c for c in res["candidates"]))
 
 
 if __name__ == "__main__":
