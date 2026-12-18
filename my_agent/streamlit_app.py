@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 from typing import Any
+from urllib.parse import urlparse
 
 import streamlit as st
 from pydantic import ValidationError
@@ -34,7 +35,7 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_runtime(runtime_version: str = "2026-12-18-v13") -> tuple[AsyncLoopRunner, CivicService]:
+def get_runtime(runtime_version: str = "2026-12-18-v14") -> tuple[AsyncLoopRunner, CivicService]:
     runner = AsyncLoopRunner()
     service = CivicService()
     runner.run(service.startup())
@@ -275,37 +276,95 @@ tab_ballot, tab_speech, tab_specific_speech, tab_views, tab_compare, tab_records
 )
 
 
+def _format_source_badges(urls: list[str]) -> str:
+    links: list[str] = []
+    seen: set[str] = set()
+    for u in urls:
+        u_clean = (u or "").strip()
+        if not u_clean or u_clean in seen:
+            continue
+        seen.add(u_clean)
+        host = (urlparse(u_clean).hostname or "source").removeprefix("www.")
+        if host == "news.google.com":
+            host = "news source"
+        links.append(f"[{host}]({u_clean})")
+    return " · ".join(links[:3])
+
+
 def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str, *, is_broad: bool = False) -> None:
     """Render either a single-speech summary or a Broad Summary across multiple speeches."""
     summary = _translate_payload(raw_summary, active_lang)
-    st.markdown("### Broad Summary Overview" if is_broad else "### Overview")
-    st.write(summary.get("overview", ""))
+    issue_sections = summary.get("issue_sections") or []
+    overall_positions = summary.get("overall_positions") or []
+    attribution_note = summary.get("attribution_note")
 
-    if summary.get("claims_and_quotes"):
-        st.markdown("### Main Claims & Quotes")
-        for item in summary["claims_and_quotes"]:
-            st.markdown(f"- `{item['kind']}` **{item['claim']}**")
-            if item.get("quote"):
-                st.caption(f"Quote: “{item['quote']}”")
-            if item.get("verification_context"):
-                ctx = item["verification_context"]
-                url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
-                st.markdown(f"  - Context: {ctx}{url}")
+    if summary.get("overview"):
+        st.markdown("### Executive Overview" if issue_sections else ("### Broad Summary Overview" if is_broad else "### Overview"))
+        st.write(summary.get("overview", ""))
 
-    if summary.get("current_event_views"):
-        st.markdown("### Estimated Views on Current Events")
+    if issue_sections:
+        st.markdown("### 1. Views on Current Events")
+        for sec in issue_sections:
+            st.markdown(f"#### {sec.get('heading', 'Policy Area')}")
+            if sec.get("subtitle"):
+                st.caption(sec["subtitle"])
+            if sec.get("thesis"):
+                st.write(sec["thesis"])
+            args = sec.get("main_arguments") or []
+            if args:
+                st.markdown("**Main arguments and positions:**")
+                for arg in args:
+                    st.markdown(f"- {arg}")
+            examples = sec.get("dated_examples") or []
+            badges = _format_source_badges(sec.get("source_urls") or [])
+            for idx, ex in enumerate(examples):
+                suffix = f" ({badges})" if (badges and idx == len(examples) - 1) else ""
+                st.markdown(f"{ex}{suffix}")
+            if not examples and badges:
+                st.caption(f"Sources: {badges}")
+    elif summary.get("current_event_views"):
+        st.markdown("### Views on Current Events")
         for view in summary["current_event_views"]:
             st.markdown(f"- {view}")
 
-    c1, c2 = st.columns(2)
-    with c1:
-        st.markdown("**Main Themes**")
-        for t in summary.get("main_themes", []):
-            st.markdown(f"- {t}")
-    with c2:
-        st.markdown("**Policy Proposals**")
-        for p in summary.get("policy_proposals", []):
-            st.markdown(f"- {p}")
+    if overall_positions:
+        heading_num = "2. " if issue_sections else ""
+        st.markdown(f"### {heading_num}Overall Summary of Political Positions")
+        st.write("Looking across these recent speeches, statements, and interviews, several consistent priorities emerge:")
+        for idx, pos in enumerate(overall_positions, start=1):
+            if ":" in pos:
+                label, rest = pos.split(":", 1)
+                st.markdown(f"{idx}. **{label.strip()}:** {rest.strip()}")
+            else:
+                st.markdown(f"{idx}. {pos}")
+
+    if attribution_note:
+        st.info(attribution_note)
+
+    if summary.get("claims_and_quotes"):
+        with st.expander(f"Main Claims & Verbatim Quotes ({len(summary['claims_and_quotes'])})", expanded=not bool(issue_sections)):
+            for item in summary["claims_and_quotes"]:
+                st.markdown(f"- `{item['kind']}` **{item['claim']}**")
+                if item.get("quote"):
+                    st.caption(f"Quote: “{item['quote']}”")
+                if item.get("verification_context"):
+                    ctx = item["verification_context"]
+                    url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
+                    st.markdown(f"  - Context: {ctx}{url}")
+
+    themes = summary.get("main_themes") or []
+    proposals = summary.get("policy_proposals") or []
+    if themes or proposals:
+        with st.expander("Recurring Themes & Legislative Proposals", expanded=False):
+            c1, c2 = st.columns(2)
+            with c1:
+                st.markdown("**Main Themes**")
+                for t in themes:
+                    st.markdown(f"- {t}")
+            with c2:
+                st.markdown("**Policy Proposals**")
+                for p in proposals:
+                    st.markdown(f"- {p}")
 
     if is_broad and summary.get("evolution_or_consistency"):
         st.markdown("**Consistency & Shifts Across Speeches**")
@@ -329,9 +388,9 @@ def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str,
                     st.markdown(f"- **{sp.get('date', 'Unknown')}** · {link_md}{venue}")
 
     if summary.get("omissions_and_caveats"):
-        st.markdown("**Omissions & Caveats**")
-        for o in summary["omissions_and_caveats"]:
-            st.markdown(f"- {o}")
+        with st.expander("Methodology & Provider Notes", expanded=False):
+            for o in summary["omissions_and_caveats"]:
+                st.markdown(f"- {o}")
 
     _render_sources(summary.get("sources", []))
 
@@ -365,11 +424,17 @@ def _build_metadata_fallback_summary(
     return {
         "speaker": speaker,
         "overview": (
-            f"Found {len(speeches)} public speeches, remarks, or essays for {speaker} "
+            f"Retrieved {len(speeches)} public speeches, remarks, or official releases for {speaker} "
             f"(ordered most recent to oldest). Full AI synthesis was unavailable ({reason}), "
-            "so retrieved titles and excerpts are summarized below."
+            "so retrieved statements and excerpts are organized below."
         ),
         "speeches_covered": speeches,
+        "issue_sections": [],
+        "overall_positions": [],
+        "attribution_note": (
+            f"An important distinction: these items reflect {speaker}'s stated positions and public "
+            "releases, not independently established causal explanations."
+        ),
         "current_event_views": highlights[:5],
         "main_themes": highlights[:8],
         "policy_proposals": [],
@@ -420,7 +485,7 @@ def _load_speeches_for_candidate(
         state=clean_state,
         office=clean_office,
         topic=clean_topic,
-        limit=10,
+        limit=12,
     )
     discovered = run_async(service.find_speeches(req), tag="speech_broad")
     speeches = discovered.get("speeches") or []
