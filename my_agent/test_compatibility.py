@@ -584,6 +584,38 @@ class MergedCompatibilityTests(unittest.TestCase):
             self.assertIn("Medicare", res["summary"]["overview"])
             self.assertTrue(res["summary"]["claims_and_quotes"])
 
+    def test_async_loop_runner_cancel_stops_inflight_task(self) -> None:
+        import asyncio
+        import concurrent.futures
+        import threading
+        import time
+        from service import AsyncLoopRunner
+
+        runner = AsyncLoopRunner()
+        started = threading.Event()
+        outcome: list[str] = []
+
+        async def _slow_task() -> str:
+            started.set()
+            await asyncio.sleep(10)
+            return "done"
+
+        def _worker() -> None:
+            try:
+                runner.run(_slow_task(), timeout=15.0, tag="speech_broad")
+            except concurrent.futures.CancelledError:
+                outcome.append("cancelled")
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        time.sleep(0.05)
+        stopped = runner.cancel("speech_broad")
+        t.join(timeout=2.0)
+        runner.close()
+        self.assertEqual(stopped, 1)
+        self.assertEqual(outcome, ["cancelled"])
+
 
 if __name__ == "__main__":
     unittest.main()
