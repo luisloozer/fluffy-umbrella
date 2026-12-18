@@ -32,7 +32,7 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_runtime(runtime_version: str = "2026-12-18-v6") -> tuple[AsyncLoopRunner, CivicService]:
+def get_runtime(runtime_version: str = "2026-12-18-v4") -> tuple[AsyncLoopRunner, CivicService]:
     runner = AsyncLoopRunner()
     service = CivicService()
     runner.run(service.startup())
@@ -184,15 +184,8 @@ with st.sidebar:
         if status["translate_configured"]
         else "❌ Missing translation credentials"
     )
-    backup_parts = []
-    if status.get("groq_configured"):
-        backup_parts.append("Groq")
-    if status.get("hf_configured"):
-        backup_parts.append("HF BART")
-    backup_parts.append("Local Extractive")
     st.markdown(
         f"- Gemini AI (`{status['model']}`): {'✅' if status['gemini_configured'] else '❌ Missing `GOOGLE_API_KEY`'}\n"
-        f"- Backup Summarizer: ✅ ({', '.join(backup_parts)})\n"
         f"- Ballot Lookup: {'✅' if status['civic_api_configured'] else '❌ Missing `CIVIC_API_KEY`'}\n"
         f"- FEC / Congress / OpenStates: "
         f"{'✅' if (status['fec_configured'] or status['congress_configured'] or status['openstates_configured']) else '⚠️ Optional keys unset'}\n"
@@ -222,6 +215,54 @@ with st.sidebar:
 
 st.session_state.setdefault("compare_pool", [])
 st.session_state.setdefault("ballot_result", None)
+st.session_state.setdefault("ballot_carry_enabled", False)
+st.session_state.setdefault("saved_ballot", None)
+
+def ballot_people() -> list[dict[str, Any]]:
+    """Return deduplicated, non-sensitive ballot people for optional cross-tab use."""
+    if not st.session_state.get("ballot_carry_enabled"):
+        return []
+    data = st.session_state.get("saved_ballot") or {}
+    people: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for contest in data.get("candidate_contests") or []:
+        for candidate in contest.get("candidates") or []:
+            name = (candidate.get("name") or "").strip()
+            office = (contest.get("office") or "").strip()
+            key = (name.casefold(), office.casefold())
+            if name and key not in seen:
+                seen.add(key)
+                people.append({"name": name, "party": candidate.get("party"), "office": office,
+                               "state": data.get("state"), "cycle": (data.get("election") or {}).get("electionDay", "")[:4]})
+    for group in ("current_representatives", "federal_candidates"):
+        for candidate in data.get(group) or []:
+            name = (candidate.get("name") or "").strip()
+            office = (candidate.get("office") or "").strip()
+            key = (name.casefold(), office.casefold())
+            if name and key not in seen:
+                seen.add(key)
+                people.append({"name": name, "party": candidate.get("party"), "office": office,
+                               "state": data.get("state"), "cycle": None})
+    return people
+
+def ballot_context() -> str:
+    """Minimal context; never include street address or coordinates."""
+    if not st.session_state.get("ballot_carry_enabled"):
+        return ""
+    data = st.session_state.get("saved_ballot") or {}
+    election = data.get("election") or {}
+    names = ballot_people()[:30]
+    measures = [str(x.get("title") or "")[:120] for x in (data.get("referendums") or [])[:15]]
+    if not names and not measures:
+        return ""
+    lines = ["User-selected saved ballot context (may be incomplete or outdated; verify against official sources):",
+             f"State: {str(data.get('state') or 'Unknown')[:2]}",
+             f"Election: {str(election.get('name') or 'Unknown')[:100]}",
+             f"Election date: {str(election.get('electionDay') or 'Unknown')[:20]}"]
+    lines += [f"Person: {x['name'][:100]} | Office: {x['office'][:100]} | Party: {str(x.get('party') or 'Unknown')[:60]}" for x in names]
+    lines += [f"Ballot measure: {x}" for x in measures if x]
+    return "\n".join(lines)
+
 st.session_state.setdefault("ballot_research_result", None)
 st.session_state.setdefault("speech_candidate", None)
 st.session_state.setdefault("discovered_speeches", None)
@@ -232,16 +273,13 @@ st.session_state.setdefault("speech_tab_error", None)
 st.session_state.setdefault("speech_tab_notice", None)
 st.session_state.setdefault("direct_speech_output", None)
 st.session_state.setdefault("direct_speech_error", None)
-st.session_state.setdefault("specific_speech_output", None)
-st.session_state.setdefault("specific_speech_error", None)
 st.session_state.setdefault("civic_chat_history", [])
 
 st.title("🏛️ CivicBrief 2")
-tab_ballot, tab_speech, tab_specific_speech, tab_views, tab_compare, tab_records = st.tabs(
+tab_ballot, tab_speech, tab_views, tab_compare, tab_records = st.tabs(
     [
         "🗳️ My Ballot",
-        "🎙️ Broad Speech Summary",
-        "📄 Specific Speech",
+        "🎙️ Speech Summarizer",
         "📰 Current Event Views",
         "⚖️ Compare Politicians",
         "📜 Bills, Rules & Records",
@@ -254,17 +292,6 @@ def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str,
     summary = _translate_payload(raw_summary, active_lang)
     st.markdown("### Broad Summary Overview" if is_broad else "### Overview")
     st.write(summary.get("overview", ""))
-
-    if summary.get("claims_and_quotes"):
-        st.markdown("### Main Claims & Quotes")
-        for item in summary["claims_and_quotes"]:
-            st.markdown(f"- `{item['kind']}` **{item['claim']}**")
-            if item.get("quote"):
-                st.caption(f"Quote: “{item['quote']}”")
-            if item.get("verification_context"):
-                ctx = item["verification_context"]
-                url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
-                st.markdown(f"  - Context: {ctx}{url}")
 
     if summary.get("current_event_views"):
         st.markdown("### Highlighted Views on Current Events")
@@ -285,6 +312,17 @@ def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str,
         st.markdown("**Consistency & Shifts Across Speeches**")
         for item in summary["evolution_or_consistency"]:
             st.markdown(f"- {item}")
+
+    if summary.get("claims_and_quotes"):
+        st.markdown("### Key Claims & Quotes")
+        for item in summary["claims_and_quotes"]:
+            st.markdown(f"- `{item['kind']}` **{item['claim']}**")
+            if item.get("quote"):
+                st.caption(f"Quote: “{item['quote']}”")
+            if item.get("verification_context"):
+                ctx = item["verification_context"]
+                url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
+                st.markdown(f"  - Context: {ctx}{url}")
 
     if is_broad and summary.get("speeches_covered"):
         with st.expander(f"Speeches Included ({len(summary['speeches_covered'])}, most recent first)", expanded=False):
@@ -338,16 +376,7 @@ def _build_metadata_fallback_summary(
         "main_themes": highlights[:8],
         "policy_proposals": [],
         "evolution_or_consistency": [],
-        "claims_and_quotes": [
-            {
-                "claim": h,
-                "kind": "verifiable_fact_claim",
-                "quote": None,
-                "verification_context": None,
-                "source_url": None,
-            }
-            for h in highlights[:5]
-        ],
+        "claims_and_quotes": [],
         "omissions_and_caveats": [
             f"AI synthesis unavailable ({reason}); showing retrieved speech/essay records directly."
         ],
@@ -414,14 +443,12 @@ def _load_speeches_for_candidate(
     }
     st.session_state["discovered_speeches"] = discovered
     st.session_state["politician_speech_output"] = summary_output
-    st.session_state["specific_speech_output"] = None
-    st.session_state["specific_speech_error"] = None
     st.session_state["speech_tab_error"] = None
     st.session_state["speech_tab_notice"] = None
 
 
-def _render_broad_speech_panel(key_ns: str, active_lang: str) -> None:
-    """Render the Broad Summary (paragraph of views + main claims + current-event views) across all speeches."""
+def _render_politician_speech_panel(key_ns: str, active_lang: str) -> None:
+    """Shared panel displaying the generated summary plus options to drill into specific speeches/essays."""
     cand = st.session_state.get("speech_candidate") or {}
     discovered = st.session_state.get("discovered_speeches")
     if not cand or not discovered:
@@ -430,7 +457,7 @@ def _render_broad_speech_panel(key_ns: str, active_lang: str) -> None:
     speeches = discovered.get("speeches") or []
     speaker = cand["name"]
     subtitle = " · ".join(p for p in (cand.get("office"), cand.get("state")) if p)
-    st.markdown(f"#### Broad Speech & Essay Summary for {speaker}" + (f" ({subtitle})" if subtitle else ""))
+    st.markdown(f"#### Speeches & Essays Summary for {speaker}" + (f" ({subtitle})" if subtitle else ""))
     if discovered.get("notes"):
         st.caption(discovered["notes"])
 
@@ -438,48 +465,84 @@ def _render_broad_speech_panel(key_ns: str, active_lang: str) -> None:
         st.warning(
             f"No verified public speeches or essays were found for **{speaker}** across the active APIs "
             "or Google Search. Try entering their name without middle initials/prefixes, clearing the Topic Filter, "
-            "or summarizing a transcript/URL directly in the **📄 Specific Speech** tab."
+            "or pasting a speech transcript / URL directly via the tabs above."
         )
         return
 
     output = st.session_state.get("politician_speech_output")
     if output:
         _render_speech_summary_output(
-            output["summary"], active_lang, is_broad=output.get("is_broad", True)
+            output["summary"], active_lang, is_broad=output.get("is_broad", False)
         )
         st.divider()
 
+    mode = st.radio(
+        "Summary Scope",
+        ["Broad Summary (All Speeches & Essays)", "Specific Speech / Essay (Most Recent to Oldest)"],
+        horizontal=True,
+        key=f"scope_{key_ns}",
+    )
     verify_claims = st.checkbox(
         "Verify factual claims with Google Search",
         value=False,
-        key=f"verify_broad_{key_ns}",
+        key=f"verify_{key_ns}",
     )
-    st.caption(
-        f"Synthesizes across all {len(speeches)} discovered speeches & essays (most recent to oldest). "
-        "To select and summarize one individual speech, switch to the **📄 Specific Speech** tab."
-    )
-    if st.button("Regenerate Broad Summary", type="primary", key=f"broad_btn_{key_ns}"):
-        try:
-            req = BroadSpeechSummaryRequest(
-                speaker=speaker,
-                state=cand.get("state") if cand.get("state") and len(cand["state"]) == 2 else None,
-                office=cand.get("office") or None,
-                topic=cand.get("topic") or None,
-                verify_claims=verify_claims,
-            )
-            items = [SpeechCandidateItem(**s) for s in speeches]
-            with st.spinner(f"Building Broad Summary across {len(items)} speeches & essays..."):
-                res = run_async(service.broad_speech_summary(req, speeches=items))
-            st.session_state["politician_speech_output"] = {"is_broad": True, "summary": res["summary"]}
-            st.session_state["speech_tab_error"] = None
-            st.rerun()
-        except Exception as exc:
-            reason = _format_ui_error(exc)
-            st.warning(f"Broad AI synthesis unavailable ({reason}). Showing retrieved speech/essay records.")
-            st.session_state["politician_speech_output"] = {
-                "is_broad": True,
-                "summary": _build_metadata_fallback_summary(speaker, speeches, reason),
-            }
+
+    if mode == "Broad Summary (All Speeches & Essays)":
+        st.caption(f"Broad Summary synthesizes across all {len(speeches)} discovered speeches & essays (most recent to oldest).")
+        if st.button("Regenerate Broad Summary", type="primary", key=f"broad_btn_{key_ns}"):
+            try:
+                req = BroadSpeechSummaryRequest(
+                    speaker=speaker,
+                    state=cand.get("state") if cand.get("state") and len(cand["state"]) == 2 else None,
+                    office=cand.get("office") or None,
+                    topic=cand.get("topic") or None,
+                    verify_claims=verify_claims,
+                )
+                items = [SpeechCandidateItem(**s) for s in speeches]
+                with st.spinner(f"Building Broad Summary across {len(items)} speeches & essays..."):
+                    res = run_async(service.broad_speech_summary(req, speeches=items))
+                st.session_state["politician_speech_output"] = {"is_broad": True, "summary": res["summary"]}
+                st.session_state["speech_tab_error"] = None
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not regenerate broad summary: {_format_ui_error(exc)}")
+    else:
+        st.caption("Ordered chronologically from most recent to oldest:")
+        labels = []
+        for idx, sp in enumerate(speeches):
+            venue = f" — {sp['venue_or_event']}" if sp.get("venue_or_event") else ""
+            labels.append(f"{idx + 1}. {sp.get('date', 'Unknown')} · {sp.get('title', 'Speech')}{venue}")
+
+        selected_idx = st.selectbox(
+            "Choose a specific speech or essay",
+            options=list(range(len(speeches))),
+            format_func=lambda i: labels[i],
+            key=f"pick_{key_ns}",
+        )
+        chosen = speeches[selected_idx]
+        if chosen.get("summary_snippet"):
+            st.caption(chosen["summary_snippet"])
+        if chosen.get("url"):
+            st.markdown(f"[Open source]({chosen['url']})")
+
+        if st.button("Summarize Selected Speech / Essay", type="primary", key=f"one_btn_{key_ns}"):
+            try:
+                req = SpeechSummarizeRequest(
+                    speech_url=(chosen.get("url") or "").strip() or None,
+                    speaker=speaker,
+                    title=chosen.get("title"),
+                    date=chosen.get("date"),
+                    verify_claims=verify_claims,
+                    allow_search_fallback=True,
+                )
+                with st.spinner(f"Summarizing '{chosen.get('title', 'speech')}'..."):
+                    res = run_async(service.summarize_speech(req))
+                st.session_state["politician_speech_output"] = {"is_broad": False, "summary": res["summary"]}
+                st.session_state["speech_tab_error"] = None
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not summarize selected item: {_format_ui_error(exc)}")
 
 
 def _render_person_action_row(
@@ -646,12 +709,26 @@ with tab_ballot:
             )
             with st.spinner("Looking up ballot contests and district representatives..."):
                 st.session_state["ballot_result"] = run_async(service.ballot_lookup(q))
+                # Session-only saved snapshot, separate from the short-lived API cache.
+                st.session_state["saved_ballot"] = st.session_state["ballot_result"]
                 st.session_state["ballot_research_result"] = None
         except ValidationError as exc:
             st.warning(exc.errors()[0]["msg"])
         except ServiceError as exc:
             st.error(exc.detail)
 
+    st.markdown("#### Saved My Ballot results")
+    st.toggle("Use my saved ballot results in other tabs", key="ballot_carry_enabled",
+              help="Off by default. When on, candidate choices and a limited ballot summary become available across tabs. Your street address is not shared with the AI assistant.")
+    if st.session_state.get("saved_ballot"):
+        st.caption("Saved for this browser session. Switching tabs will not erase these results.")
+        if st.button("Clear saved ballot results", key="clear_saved_ballot"):
+            st.session_state["saved_ballot"] = None
+            st.session_state["ballot_result"] = None
+            st.session_state["ballot_research_result"] = None
+            st.rerun()
+    else:
+        st.caption("Look up a ballot to save results for this session.")
     ballot_data = st.session_state.get("ballot_result")
     if ballot_data:
         loc = ballot_data.get("location_info") or {}
@@ -750,345 +827,228 @@ with tab_ballot:
         st.markdown(f"### Candidate Brief: {br['candidate']['name']}")
         _render_candidate_report(br, active_lang)
 
-# --- Tab 2: Broad Speech Summary ---
+# --- Tab 2: Speech Summarizer ---
 with tab_speech:
-    st.subheader("Broad Speech & Essay Summary")
-    st.caption(
-        "Discover a politician's public speeches and essays and generate a comprehensive overview of their views, "
-        "main claims, and current-event positions. To inspect a single speech or paste text/URL, use **📄 Specific Speech**."
-    )
-
-    if st.session_state.get("speech_tab_error"):
-        st.error(st.session_state["speech_tab_error"])
-    if st.session_state.get("speech_tab_notice"):
-        st.info(st.session_state["speech_tab_notice"])
-
-    st.markdown("#### Filter Candidates by State")
-    st_col1, st_col2 = st.columns([2, 1])
-    sp_state_codes = sorted(STATE_FIPS.keys())
-    chosen_sp_state = st_col1.selectbox(
-        "State",
-        options=sp_state_codes,
-        format_func=lambda code: f"{code} — {STATE_FIPS[code][1]}",
-        key="speech_filter_state",
-    )
-    st_col2.markdown("<br>", unsafe_allow_html=True)
-    if st_col2.button("List Candidates in State", type="primary", key="list_state_cands_btn"):
-        try:
-            st.session_state["speech_tab_error"] = None
-            st.session_state["speech_tab_notice"] = None
-            with st.spinner(f"Loading candidates in {STATE_FIPS[chosen_sp_state][1]}..."):
-                raw_state_cands = run_async(service.list_state_candidates(chosen_sp_state))
-            if raw_state_cands.get("candidates") and hasattr(service, "filter_candidates_with_speeches"):
-                with st.spinner("Checking which candidates have speech data across APIs..."):
-                    avail = run_async(
-                        service.filter_candidates_with_speeches(raw_state_cands["candidates"])
-                    )
-                raw_state_cands["speech_availability"] = avail
-            st.session_state["speech_state_candidates"] = raw_state_cands
-            st.session_state["speech_research_result"] = None
-            if not raw_state_cands.get("candidates"):
-                st.session_state["speech_tab_error"] = (
-                    f"No candidates returned for {STATE_FIPS[chosen_sp_state][1]}. "
-                    "Configure at least one candidate/AI key (`FEC_API_KEY`, `CONGRESS_API_KEY`, "
-                    "`OPENSTATES_API_KEY`, or `GOOGLE_API_KEY`)."
-                )
-        except Exception as exc:
-            st.session_state["speech_tab_error"] = (
-                f"Failed to load candidates for {STATE_FIPS[chosen_sp_state][1]}: {_format_ui_error(exc)}"
-            )
-        st.rerun()
-
-    only_with_speeches = st.checkbox(
-        "Only display candidates with available speech data",
-        value=True,
-        key="speech_only_with_data",
-        help="Checks GovInfo, Congress.gov, Internet Archive, Federal Register, Wikisource, and Google Search and hides candidates with no matching speeches.",
-    )
-
-    preset_cand = st.session_state.get("speech_candidate") or {}
-    with st.form("politician_speech_search_form"):
-        st.caption("Search any politician directly by name (or click 🎙️ Speeches in the state list below):")
-        sc1, sc2, sc3 = st.columns([2, 1, 2])
-        p_name = sc1.text_input(
-            "Politician / Candidate Name",
-            value=preset_cand.get("name", ""),
-            placeholder="Pick from state list below or type a name (e.g. Nancy Pelosi)...",
-        )
-        p_state = sc2.text_input(
-            "State (optional, 2 letters)",
-            value=preset_cand.get("state") or "",
-            max_chars=2,
-            placeholder="CA",
-        )
-        p_topic = sc3.text_input(
-            "Topic Filter (optional)",
-            value=preset_cand.get("topic") or "",
-            placeholder="e.g. economy, healthcare",
-        )
-        find_submitted = st.form_submit_button("Summarize Speeches (Broad)", type="primary")
-
-    if find_submitted:
-        if not p_name.strip():
-            st.session_state["speech_tab_error"] = "Please enter a politician or candidate name before submitting."
+    st.subheader("Summarize a Political Speech")
+    carried_people = ballot_people()
+    if carried_people:
+        chosen_person = st.selectbox("Use a person from My Ballot (optional)",
+                                     options=[None] + list(range(len(carried_people))),
+                                     format_func=lambda i: "Choose a saved person" if i is None else f"{carried_people[i]['name']} | {carried_people[i]['office']}",
+                                     key="speech_saved_person")
+        if chosen_person is not None and st.button("Load saved person into speech search", key="speech_load_saved"):
+            person = carried_people[chosen_person]
+            st.session_state["speech_candidate"] = {"name": person["name"], "state": person["state"],
+                                                     "office": person["office"], "topic": None}
+            st.session_state["speech_input_mode"] = "Politician / Ballot Candidate"
             st.rerun()
-        try:
-            with st.spinner(f"Finding and summarizing speeches & essays for {p_name.strip()}..."):
-                _load_speeches_for_candidate(
-                    p_name.strip(),
-                    state=p_state.strip().upper() or None,
-                    office=preset_cand.get("office"),
-                    topic=p_topic.strip() or None,
-                )
-            st.rerun()
-        except Exception as exc:
-            st.session_state["speech_tab_error"] = (
-                f"Could not discover speeches for {p_name.strip()}: {_format_ui_error(exc)}"
-            )
-            st.rerun()
-
-    if st.session_state.get("discovered_speeches") or st.session_state.get("speech_research_result"):
-        _render_broad_speech_panel("broad", active_lang)
-        if st.session_state.get("speech_research_result"):
-            st.divider()
-            sr = st.session_state["speech_research_result"]
-            st.markdown(f"### Candidate Brief: {sr['candidate']['name']}")
-            _render_candidate_report(sr, active_lang)
-        st.divider()
-
-    state_cands_data = st.session_state.get("speech_state_candidates")
-    if state_cands_data:
-        all_state_cands = state_cands_data.get("candidates") or []
-        st_label = state_cands_data.get("state_name") or state_cands_data.get("state", "")
-        sources_str = ", ".join(state_cands_data.get("sources_used") or []) or "none"
-
-        avail = state_cands_data.get("speech_availability")
-        if only_with_speeches and all_state_cands and avail is None:
-            if hasattr(service, "filter_candidates_with_speeches"):
-                try:
-                    with st.spinner("Checking which candidates have speech data across APIs..."):
-                        avail = run_async(service.filter_candidates_with_speeches(all_state_cands))
-                    state_cands_data["speech_availability"] = avail
-                except Exception as exc:
-                    st.error(f"Speech availability check failed: {_format_ui_error(exc)}")
-            else:
-                st.warning(
-                    "`service.py` on this deployment is out of date (`filter_candidates_with_speeches` not found). "
-                    "Make sure all updated files are pushed to GitHub and reboot the app."
-                )
-
-        if only_with_speeches and avail is not None:
-            candidate_pool = avail.get("candidates") or []
-            active_apis = ", ".join(avail.get("active_speech_apis") or [])
-            st.caption(
-                f"{len(candidate_pool)} of {len(all_state_cands)} candidates in {st_label} have speech data "
-                f"({avail.get('hidden_count', 0)} hidden · Checked {avail.get('checked_count', 0)} via: {active_apis}; "
-                f"Candidate sources: {sources_str})"
-            )
-            if avail.get("insufficient_data"):
-                missing_govinfo = (
-                    " Configure `GOVINFO_API_KEY` for full Congressional Record (`CREC`) floor-speech search."
-                    if not status.get("govinfo_configured")
-                    else ""
-                )
-                st.warning(
-                    f"Insufficient speech data for most candidates in {st_label}: only "
-                    f"{len(candidate_pool)} of {avail.get('checked_count', 0)} checked candidates had speeches in "
-                    f"current APIs ({active_apis}).{missing_govinfo} "
-                    "State legislators and local/challenger candidates often lack coverage in federal archives—"
-                    "uncheck the filter above to try AI web search per candidate."
-                )
-        else:
-            candidate_pool = all_state_cands
-            st.caption(f"{len(all_state_cands)} candidates/officials found in {st_label} (Sources: {sources_str})")
-
-        if candidate_pool:
-            filter_text = st.text_input(
-                "Filter candidate list by name, party, or office",
-                placeholder="e.g. Senator, Democrat, Smith...",
-                key="speech_cand_list_filter",
-            )
-            needle = filter_text.strip().casefold()
-            visible_cands = [
-                c
-                for c in candidate_pool
-                if not needle
-                or needle in (c.get("name") or "").casefold()
-                or needle in (c.get("party") or "").casefold()
-                or needle in (c.get("office") or "").casefold()
-            ]
-            st.caption(f"Showing {len(visible_cands)} of {len(candidate_pool)} in {st_label}")
-            has_active_output = bool(
-                st.session_state.get("discovered_speeches") or st.session_state.get("speech_research_result")
-            )
-            with st.expander(f"Candidates in {st_label} ({len(visible_cands)})", expanded=not has_active_output):
-                for ci, cand in enumerate(visible_cands):
-                    speech_badge = ""
-                    if cand.get("speech_count"):
-                        sp_srcs = ", ".join(cand.get("speech_sources") or [])
-                        speech_badge = f" · 🎙️ {cand['speech_count']} speech matches ({sp_srcs})"
-                    elif cand.get("speech_sources"):
-                        sp_srcs = ", ".join(cand.get("speech_sources") or [])
-                        speech_badge = f" · 🎙️ Transcripts via {sp_srcs}"
-                    sub = f"{cand.get('office', '')} · Source: {cand.get('source', '')}{speech_badge}".strip(" ·")
-                    _render_person_action_row(
-                        cand["name"],
-                        cand.get("party"),
-                        sub,
-                        cand.get("url"),
-                        cand.get("research_query"),
-                        f"sp_state_{state_cands_data.get('state', '')}_{ci}",
-                        from_ballot=False,
-                    )
-        elif not all_state_cands:
-            st.info(
-                f"No candidates returned for {st_label}. Configure `FEC_API_KEY`, "
-                "`CONGRESS_API_KEY`, `OPENSTATES_API_KEY`, or `GOOGLE_API_KEY`."
-            )
-        else:
-            st.info(
-                f"No candidates in {st_label} had speeches in the current speech APIs. "
-                "Uncheck **Only display candidates with available speech data** above to view all candidates or use the name search above."
-            )
-
-# --- Tab 3: Specific Speech Selection & Summarizer (Dedicated Space) ---
-with tab_specific_speech:
-    st.subheader("Specific Speech / Essay Selection & Summarizer")
-    st.caption(
-        "Dedicated workspace for choosing an individual speech or essay (most recent to oldest), "
-        "pasting a transcript, or summarizing a specific public speech URL."
-    )
-
-    spec_mode = st.radio(
+    st.session_state.setdefault("speech_input_mode", "Politician / Ballot Candidate")
+    input_mode = st.radio(
         "Input Source",
-        ["Select Specific Speech by Politician", "Paste Transcript", "Public Speech URL"],
+        ["Politician / Ballot Candidate", "Paste Transcript", "Public Speech URL"],
         horizontal=True,
-        key="specific_speech_mode",
+        key="speech_input_mode",
     )
 
-    if spec_mode == "Select Specific Speech by Politician":
-        spec_cand = st.session_state.get("speech_candidate") or {}
-        spec_disc = st.session_state.get("discovered_speeches")
+    if input_mode == "Politician / Ballot Candidate":
+        if st.session_state.get("speech_tab_error"):
+            st.error(st.session_state["speech_tab_error"])
+        if st.session_state.get("speech_tab_notice"):
+            st.info(st.session_state["speech_tab_notice"])
 
-        with st.form("specific_speech_lookup_form"):
-            st.caption("Load a politician's speeches & essays (or pick directly from the ones already loaded in Broad Speech Summary):")
-            ssc1, ssc2, ssc3 = st.columns([2, 1, 2])
-            s_name = ssc1.text_input(
-                "Politician Name",
-                value=spec_cand.get("name", ""),
-                placeholder="e.g. Nancy Pelosi, Bernie Sanders",
+        st.markdown("#### Filter Candidates by State")
+        st_col1, st_col2 = st.columns([2, 1])
+        sp_state_codes = sorted(STATE_FIPS.keys())
+        chosen_sp_state = st_col1.selectbox(
+            "State",
+            options=sp_state_codes,
+            format_func=lambda code: f"{code} — {STATE_FIPS[code][1]}",
+            key="speech_filter_state",
+        )
+        st_col2.markdown("<br>", unsafe_allow_html=True)
+        if st_col2.button("List Candidates in State", type="primary", key="list_state_cands_btn"):
+            try:
+                st.session_state["speech_tab_error"] = None
+                st.session_state["speech_tab_notice"] = None
+                with st.spinner(f"Loading candidates in {STATE_FIPS[chosen_sp_state][1]}..."):
+                    raw_state_cands = run_async(service.list_state_candidates(chosen_sp_state))
+                if raw_state_cands.get("candidates") and hasattr(service, "filter_candidates_with_speeches"):
+                    with st.spinner("Checking which candidates have speech data across APIs..."):
+                        avail = run_async(
+                            service.filter_candidates_with_speeches(raw_state_cands["candidates"])
+                        )
+                    raw_state_cands["speech_availability"] = avail
+                st.session_state["speech_state_candidates"] = raw_state_cands
+                st.session_state["speech_research_result"] = None
+                if not raw_state_cands.get("candidates"):
+                    st.session_state["speech_tab_error"] = (
+                        f"No candidates returned for {STATE_FIPS[chosen_sp_state][1]}. "
+                        "Configure at least one candidate/AI key (`FEC_API_KEY`, `CONGRESS_API_KEY`, "
+                        "`OPENSTATES_API_KEY`, or `GOOGLE_API_KEY`)."
+                    )
+            except Exception as exc:
+                st.session_state["speech_tab_error"] = (
+                    f"Failed to load candidates for {STATE_FIPS[chosen_sp_state][1]}: {_format_ui_error(exc)}"
+                )
+            st.rerun()
+
+        only_with_speeches = st.checkbox(
+            "Only display candidates with available speech data",
+            value=True,
+            key="speech_only_with_data",
+            help="Checks GovInfo, Congress.gov, Internet Archive, Federal Register, Wikisource, and Google Search and hides candidates with no matching speeches.",
+        )
+
+        preset_cand = st.session_state.get("speech_candidate") or {}
+        with st.form("politician_speech_search_form"):
+            st.caption("Search any politician directly by name (or select one from the state list below):")
+            sc1, sc2, sc3 = st.columns([2, 1, 2])
+            p_name = sc1.text_input(
+                "Politician / Candidate Name",
+                value=preset_cand.get("name", ""),
+                placeholder="Pick from state list below or type a name (e.g. Bernie Sanders)...",
             )
-            s_state = ssc2.text_input(
+            p_state = sc2.text_input(
                 "State (optional, 2 letters)",
-                value=spec_cand.get("state") or "",
+                value=preset_cand.get("state") or "",
                 max_chars=2,
                 placeholder="CA",
             )
-            s_topic = ssc3.text_input(
+            p_topic = sc3.text_input(
                 "Topic Filter (optional)",
-                value=spec_cand.get("topic") or "",
+                value=preset_cand.get("topic") or "",
                 placeholder="e.g. economy, healthcare",
             )
-            load_spec_list = st.form_submit_button("Load Speech List", type="primary")
+            find_submitted = st.form_submit_button("Find Speeches", type="primary")
 
-        if load_spec_list:
-            if not s_name.strip():
-                st.session_state["specific_speech_error"] = "Please enter a politician name to load speeches."
-            else:
-                try:
-                    st.session_state["specific_speech_error"] = None
-                    req = SpeechSearchRequest(
-                        speaker=s_name.strip(),
-                        state=s_state.strip().upper() or None,
-                        office=spec_cand.get("office"),
-                        topic=s_topic.strip() or None,
-                        limit=10,
+        if find_submitted:
+            if not p_name.strip():
+                st.session_state["speech_tab_error"] = "Please enter a politician or candidate name before clicking Find Speeches."
+                st.rerun()
+            try:
+                with st.spinner(f"Finding and summarizing speeches & essays for {p_name.strip()}..."):
+                    _load_speeches_for_candidate(
+                        p_name.strip(),
+                        state=p_state.strip().upper() or None,
+                        office=preset_cand.get("office"),
+                        topic=p_topic.strip() or None,
                     )
-                    with st.spinner(f"Loading speech list for {s_name.strip()}..."):
-                        discovered = run_async(service.find_speeches(req))
-                    st.session_state["speech_candidate"] = {
-                        "name": s_name.strip(),
-                        "state": s_state.strip().upper() or None,
-                        "office": spec_cand.get("office"),
-                        "topic": s_topic.strip() or None,
-                    }
-                    st.session_state["discovered_speeches"] = discovered
-                    st.session_state["specific_speech_output"] = None
-                    st.rerun()
-                except Exception as exc:
-                    st.session_state["specific_speech_error"] = (
-                        f"Could not load speeches for {s_name.strip()}: {_format_ui_error(exc)}"
-                    )
-
-        if st.session_state.get("specific_speech_error"):
-            st.error(st.session_state["specific_speech_error"])
-
-        spec_cand = st.session_state.get("speech_candidate") or {}
-        spec_disc = st.session_state.get("discovered_speeches")
-        if spec_cand and spec_disc:
-            speeches = spec_disc.get("speeches") or []
-            speaker = spec_cand["name"]
-            st.markdown(f"#### Select a Specific Speech or Essay by {speaker}")
-            if not speeches:
-                st.info(
-                    f"No speeches or essays were found for {speaker}. Try another spelling or use **Paste Transcript** / **Public Speech URL**."
+                st.rerun()
+            except Exception as exc:
+                st.session_state["speech_tab_error"] = (
+                    f"Could not discover speeches for {p_name.strip()}: {_format_ui_error(exc)}"
                 )
-            else:
-                labels = []
-                for idx, sp in enumerate(speeches):
-                    venue = f" — {sp['venue_or_event']}" if sp.get("venue_or_event") else ""
-                    labels.append(f"{idx + 1}. {sp.get('date', 'Unknown')} · {sp.get('title', 'Speech')}{venue}")
+                st.rerun()
 
-                selected_idx = st.selectbox(
-                    "Choose a specific speech or essay (most recent to oldest)",
-                    options=list(range(len(speeches))),
-                    format_func=lambda i: labels[i],
-                    key="specific_pick_idx",
-                )
-                chosen = speeches[selected_idx]
-                if chosen.get("summary_snippet"):
-                    st.caption(chosen["summary_snippet"])
-                if chosen.get("url"):
-                    st.markdown(f"[Open speech/essay source]({chosen['url']})")
-                verify_one = st.checkbox(
-                    "Verify factual claims with Google Search",
-                    value=False,
-                    key="specific_verify_claims",
-                )
-                if st.button("Summarize Selected Speech / Essay", type="primary", key="specific_summarize_btn"):
+        if st.session_state.get("discovered_speeches") or st.session_state.get("speech_research_result"):
+            _render_politician_speech_panel("tab", active_lang)
+            if st.session_state.get("speech_research_result"):
+                st.divider()
+                sr = st.session_state["speech_research_result"]
+                st.markdown(f"### Candidate Brief: {sr['candidate']['name']}")
+                _render_candidate_report(sr, active_lang)
+            st.divider()
+
+        state_cands_data = st.session_state.get("speech_state_candidates")
+        if state_cands_data:
+            all_state_cands = state_cands_data.get("candidates") or []
+            st_label = state_cands_data.get("state_name") or state_cands_data.get("state", "")
+            sources_str = ", ".join(state_cands_data.get("sources_used") or []) or "none"
+
+            avail = state_cands_data.get("speech_availability")
+            if only_with_speeches and all_state_cands and avail is None:
+                if hasattr(service, "filter_candidates_with_speeches"):
                     try:
-                        st.session_state["specific_speech_error"] = None
-                        req = SpeechSummarizeRequest(
-                            speech_url=(chosen.get("url") or "").strip() or None,
-                            speaker=speaker,
-                            title=chosen.get("title"),
-                            date=chosen.get("date"),
-                            verify_claims=verify_one,
-                            allow_search_fallback=True,
-                        )
-                        with st.spinner(f"Summarizing '{chosen.get('title', 'speech')}'..."):
-                            res = run_async(service.summarize_speech(req))
-                        st.session_state["specific_speech_output"] = res["summary"]
+                        with st.spinner("Checking which candidates have speech data across APIs..."):
+                            avail = run_async(service.filter_candidates_with_speeches(all_state_cands))
+                        state_cands_data["speech_availability"] = avail
                     except Exception as exc:
-                        st.session_state["specific_speech_output"] = None
-                        st.session_state["specific_speech_error"] = (
-                            f"Could not summarize selected item: {_format_ui_error(exc)}"
-                        )
-
-                if st.session_state.get("specific_speech_error"):
-                    st.error(st.session_state["specific_speech_error"])
-                if st.session_state.get("specific_speech_output"):
-                    st.divider()
-                    _render_speech_summary_output(
-                        st.session_state["specific_speech_output"], active_lang, is_broad=False
+                        st.error(f"Speech availability check failed: {_format_ui_error(exc)}")
+                else:
+                    st.warning(
+                        "`service.py` on this deployment is out of date (`filter_candidates_with_speeches` not found). "
+                        "Make sure you also pushed `service.py`, `retrieval.py`, `agents.py`, and `schemas.py` to GitHub "
+                        "and clicked **Reboot app** in Streamlit Cloud."
                     )
-        else:
-            st.info(
-                "Enter a politician name above (or select a politician in **🎙️ Broad Speech Summary**) to populate their list of speeches."
-            )
+
+            if only_with_speeches and avail is not None:
+                candidate_pool = avail.get("candidates") or []
+                active_apis = ", ".join(avail.get("active_speech_apis") or [])
+                st.caption(
+                    f"{len(candidate_pool)} of {len(all_state_cands)} candidates in {st_label} have speech data "
+                    f"({avail.get('hidden_count', 0)} hidden · Checked {avail.get('checked_count', 0)} via: {active_apis}; "
+                    f"Candidate sources: {sources_str})"
+                )
+                if avail.get("insufficient_data"):
+                    missing_govinfo = (
+                        " Configure `GOVINFO_API_KEY` for full Congressional Record (`CREC`) floor-speech search."
+                        if not status.get("govinfo_configured")
+                        else ""
+                    )
+                    st.warning(
+                        f"Insufficient speech data for most candidates in {st_label}: only "
+                        f"{len(candidate_pool)} of {avail.get('checked_count', 0)} checked candidates had speeches in "
+                        f"current APIs ({active_apis}).{missing_govinfo} "
+                        "State legislators and local/challenger candidates often lack coverage in federal archives—"
+                        "to expand coverage, consider approving a dedicated speech/statement API such as "
+                        "**Project Vote Smart**, **Factba.se**, or **C-SPAN Archives**, or uncheck the filter above "
+                        "to try AI web search per candidate."
+                    )
+            else:
+                candidate_pool = all_state_cands
+                st.caption(f"{len(all_state_cands)} candidates/officials found in {st_label} (Sources: {sources_str})")
+
+            if candidate_pool:
+                filter_text = st.text_input(
+                    "Filter candidate list by name, party, or office",
+                    placeholder="e.g. Senator, Democrat, Smith...",
+                    key="speech_cand_list_filter",
+                )
+                needle = filter_text.strip().casefold()
+                visible_cands = [
+                    c
+                    for c in candidate_pool
+                    if not needle
+                    or needle in (c.get("name") or "").casefold()
+                    or needle in (c.get("party") or "").casefold()
+                    or needle in (c.get("office") or "").casefold()
+                ]
+                st.caption(f"Showing {len(visible_cands)} of {len(candidate_pool)} in {st_label}")
+                has_active_output = bool(
+                    st.session_state.get("discovered_speeches") or st.session_state.get("speech_research_result")
+                )
+                with st.expander(f"Candidates in {st_label} ({len(visible_cands)})", expanded=not has_active_output):
+                    for ci, cand in enumerate(visible_cands):
+                        speech_badge = ""
+                        if cand.get("speech_count"):
+                            sp_srcs = ", ".join(cand.get("speech_sources") or [])
+                            speech_badge = f" · 🎙️ {cand['speech_count']} speech matches ({sp_srcs})"
+                        elif cand.get("speech_sources"):
+                            sp_srcs = ", ".join(cand.get("speech_sources") or [])
+                            speech_badge = f" · 🎙️ Transcripts via {sp_srcs}"
+                        sub = f"{cand.get('office', '')} · Source: {cand.get('source', '')}{speech_badge}".strip(" ·")
+                        _render_person_action_row(
+                            cand["name"],
+                            cand.get("party"),
+                            sub,
+                            cand.get("url"),
+                            cand.get("research_query"),
+                            f"sp_state_{state_cands_data.get('state', '')}_{ci}",
+                            from_ballot=False,
+                        )
+            elif not all_state_cands:
+                st.info(
+                    f"No candidates returned for {st_label}. Configure `FEC_API_KEY`, "
+                    "`CONGRESS_API_KEY`, `OPENSTATES_API_KEY`, or `GOOGLE_API_KEY`."
+                )
+            else:
+                st.info(
+                    f"No candidates in {st_label} had speeches in the current speech APIs. "
+                    "Uncheck **Only display candidates with available speech data** above to view all candidates or use the name search above."
+                )
     else:
         with st.form("speech_form"):
-            if spec_mode == "Paste Transcript":
+            if input_mode == "Paste Transcript":
                 speech_text = st.text_area("Speech Transcript", height=220, placeholder="Paste full or partial speech transcript (at least 50 characters)...")
                 speech_url = None
             else:
@@ -1103,11 +1063,11 @@ with tab_specific_speech:
 
         if speech_submitted:
             st.session_state["direct_speech_error"] = None
-            if spec_mode == "Paste Transcript" and (not speech_text or len(speech_text.strip()) < 50):
+            if input_mode == "Paste Transcript" and (not speech_text or len(speech_text.strip()) < 50):
                 st.session_state["direct_speech_error"] = (
                     "Please paste a speech transcript of at least 50 characters before clicking Summarize Speech."
                 )
-            elif spec_mode == "Public Speech URL" and (not speech_url or not speech_url.strip()):
+            elif input_mode == "Public Speech URL" and (not speech_url or not speech_url.strip()):
                 st.session_state["direct_speech_error"] = (
                     "Please enter a valid public speech URL (starting with http:// or https://)."
                 )
@@ -1141,9 +1101,17 @@ with tab_specific_speech:
 # --- Tab 3: Current Event Views ---
 with tab_views:
     st.subheader("Politician Views on Current Events")
+    carried_people = ballot_people()
+    view_person = None
+    if carried_people:
+        view_person = st.selectbox("Use a person from My Ballot (optional)",
+                                   options=[None] + list(range(len(carried_people))),
+                                   format_func=lambda i: "Enter a name manually" if i is None else f"{carried_people[i]['name']} | {carried_people[i]['office']}",
+                                   key="views_saved_person")
+    preset_view = carried_people[view_person] if view_person is not None else {}
     with st.form("views_form"):
         vc1, vc2 = st.columns(2)
-        politician = vc1.text_input("Politician Name", placeholder="e.g. Bernie Sanders")
+        politician = vc1.text_input("Politician Name", value=preset_view.get("name", ""), placeholder="e.g. Bernie Sanders")
         topic = vc2.text_input("Current Event or Policy Topic", placeholder="e.g. AI regulation, tariffs, clean energy")
         vc3, vc4, vc5 = st.columns(3)
         v_state = vc3.text_input("State (optional, 2 letters)", max_chars=2, placeholder="VT")
@@ -1186,6 +1154,28 @@ with tab_views:
 # --- Tab 4: Compare Politicians ---
 with tab_compare:
     st.subheader("Compare Politicians Side-by-Side")
+    carried_people = ballot_people()
+    if carried_people:
+        selected_people = st.multiselect("Add people from saved My Ballot results (optional)",
+                                         options=list(range(len(carried_people))),
+                                         format_func=lambda i: f"{carried_people[i]['name']} | {carried_people[i]['office']}",
+                                         key="compare_saved_people", max_selections=4)
+        if st.button("Add selected to comparison", key="compare_add_saved"):
+            pool = st.session_state["compare_pool"]
+            for i in selected_people:
+                person = carried_people[i]
+                if len(pool) >= 4:
+                    break
+                if any(x.get("name", "").casefold() == person["name"].casefold() for x in pool):
+                    continue
+                pool.append({"name": person["name"], "state": person.get("state"),
+                             "office": person.get("office"), "cycle": int(person["cycle"]) if str(person.get("cycle") or "").isdigit() else None})
+                idx = len(pool) - 1
+                for prefix, val in (("cmp_name_", person["name"]), ("cmp_state_", person.get("state") or ""),
+                                    ("cmp_office_", person.get("office") or ""),
+                                    ("cmp_cycle_", str(person.get("cycle") or ""))):
+                    st.session_state[prefix + str(idx)] = val
+            st.rerun()
     pool = st.session_state["compare_pool"]
     if pool:
         st.caption("Pre-loaded from My Ballot:")
@@ -1321,7 +1311,7 @@ with tab_records:
             ]
             try:
                 req = CivicAssistantRequest(
-                    question=user_question,
+                    question=(user_question + "\n\n" + ballot_context())[:5000] if ballot_context() else user_question,
                     history=history_turns,
                     target_language=active_lang if active_lang != "en" else None,
                 )
