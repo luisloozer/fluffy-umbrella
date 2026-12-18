@@ -267,6 +267,8 @@ class CivicService:
                 scrape_error = ServiceError(400, str(exc))
             except httpx.HTTPError as exc:
                 scrape_error = ServiceError(502, "Could not fetch speech URL.")
+        elif not speech_text and not q.speech_url:
+            scrape_error = ServiceError(400, "No speech URL provided.")
 
         if scrape_error is not None:
             if not q.allow_search_fallback:
