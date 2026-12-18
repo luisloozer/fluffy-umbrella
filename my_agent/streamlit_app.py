@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from retrieval import STATE_FIPS
 from schemas import (
     BallotQuery,
+    BroadSpeechSummaryRequest,
     CandidateQuery,
     ChatTurn,
     CivicAssistantRequest,
@@ -16,6 +17,8 @@ from schemas import (
     FederalBillQuery,
     FederalRegisterQuery,
     GovInfoQuery,
+    SpeechCandidateItem,
+    SpeechSearchRequest,
     SpeechSummarizeRequest,
     StateBillsQuery,
 )
@@ -195,7 +198,7 @@ with st.sidebar:
         "Report Language",
         options=list(lang_options.keys()),
         disabled=not status["translate_configured"],
-        help="Uses GOOGLE_API_KEY (Gemini + political glossary) by default, Cloud Translation if GOOGLE_CLOUD_PROJECT is set, or LibreTranslate as local fallback.",
+        help="Uses GOOGLE_API_KEY (Gemini + political glossary) by default, Cloud Translation if GOOGLE_CLOUD_PROJECT is set, or free Google/MyMemory translation without an API key.",
     )
     active_lang = lang_options[selected_lang_label] if status["translate_configured"] else "en"
     if active_lang != "en":
@@ -213,6 +216,10 @@ with st.sidebar:
 st.session_state.setdefault("compare_pool", [])
 st.session_state.setdefault("ballot_result", None)
 st.session_state.setdefault("ballot_research_result", None)
+st.session_state.setdefault("ballot_speech_active", False)
+st.session_state.setdefault("speech_candidate", None)
+st.session_state.setdefault("discovered_speeches", None)
+st.session_state.setdefault("politician_speech_output", None)
 st.session_state.setdefault("civic_chat_history", [])
 
 st.title("🏛️ CivicBrief")
@@ -227,6 +234,167 @@ tab_ballot, tab_speech, tab_views, tab_compare, tab_records = st.tabs(
 )
 
 
+def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str, *, is_broad: bool = False) -> None:
+    """Render either a single-speech summary or a Broad Summary across multiple speeches."""
+    summary = _translate_payload(raw_summary, active_lang)
+    st.markdown("### Broad Summary Overview" if is_broad else "### Overview")
+    st.write(summary.get("overview", ""))
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**Main Themes**")
+        for t in summary.get("main_themes", []):
+            st.markdown(f"- {t}")
+    with c2:
+        st.markdown("**Policy Proposals**")
+        for p in summary.get("policy_proposals", []):
+            st.markdown(f"- {p}")
+
+    if is_broad and summary.get("evolution_or_consistency"):
+        st.markdown("**Consistency & Shifts Across Speeches**")
+        for item in summary["evolution_or_consistency"]:
+            st.markdown(f"- {item}")
+
+    if summary.get("claims_and_quotes"):
+        st.markdown("### Key Claims & Quotes")
+        for item in summary["claims_and_quotes"]:
+            st.markdown(f"- `{item['kind']}` **{item['claim']}**")
+            if item.get("quote"):
+                st.caption(f"Quote: “{item['quote']}”")
+            if item.get("verification_context"):
+                ctx = item["verification_context"]
+                url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
+                st.markdown(f"  - Context: {ctx}{url}")
+
+    if is_broad and summary.get("speeches_covered"):
+        with st.expander(f"Speeches Included ({len(summary['speeches_covered'])}, most recent first)", expanded=False):
+            for idx, sp in enumerate(summary["speeches_covered"], start=1):
+                venue = f" — {sp['venue_or_event']}" if sp.get("venue_or_event") else ""
+                st.markdown(f"{idx}. **{sp.get('date', 'Unknown')}** · [{sp.get('title', 'Speech')}]({sp.get('url', '')}){venue}")
+
+    if summary.get("omissions_and_caveats"):
+        st.markdown("**Omissions & Caveats**")
+        for o in summary["omissions_and_caveats"]:
+            st.markdown(f"- {o}")
+
+    _render_sources(summary.get("sources", []))
+
+
+def _load_speeches_for_candidate(
+    speaker: str,
+    *,
+    state: str | None = None,
+    office: str | None = None,
+    topic: str | None = None,
+    from_ballot: bool = False,
+) -> None:
+    st.session_state["speech_candidate"] = {
+        "name": speaker,
+        "state": state,
+        "office": office,
+        "topic": topic,
+    }
+    st.session_state["politician_speech_output"] = None
+    if from_ballot:
+        st.session_state["ballot_speech_active"] = True
+        st.session_state["speech_input_mode"] = "Politician / Ballot Candidate"
+    req = SpeechSearchRequest(
+        speaker=speaker,
+        state=state if state and len(state) == 2 else None,
+        office=office or None,
+        topic=topic or None,
+        limit=10,
+    )
+    st.session_state["discovered_speeches"] = run_async(service.find_speeches(req))
+
+
+def _render_politician_speech_panel(key_ns: str, active_lang: str) -> None:
+    """Shared panel for Broad Summary vs Specific Speech (ordered most recent to oldest)."""
+    cand = st.session_state.get("speech_candidate") or {}
+    discovered = st.session_state.get("discovered_speeches")
+    if not cand or not discovered:
+        return
+
+    speeches = discovered.get("speeches") or []
+    speaker = cand["name"]
+    subtitle = " · ".join(p for p in (cand.get("office"), cand.get("state")) if p)
+    st.markdown(f"#### Speeches for {speaker}" + (f" ({subtitle})" if subtitle else ""))
+
+    if not speeches:
+        st.info("No verified public speeches were found for this politician.")
+        return
+
+    mode = st.radio(
+        "Summary Scope",
+        ["Broad Summary (All Speeches)", "Specific Speech (Most Recent to Oldest)"],
+        horizontal=True,
+        key=f"scope_{key_ns}",
+    )
+    verify_claims = st.checkbox(
+        "Verify factual claims with Google Search",
+        value=False,
+        key=f"verify_{key_ns}",
+    )
+
+    if mode == "Broad Summary (All Speeches)":
+        st.caption(f"Broad Summary synthesizes across all {len(speeches)} discovered speeches (most recent to oldest).")
+        if st.button("Generate Broad Summary", type="primary", key=f"broad_btn_{key_ns}"):
+            try:
+                req = BroadSpeechSummaryRequest(
+                    speaker=speaker,
+                    state=cand.get("state") if cand.get("state") and len(cand["state"]) == 2 else None,
+                    office=cand.get("office") or None,
+                    topic=cand.get("topic") or None,
+                    verify_claims=verify_claims,
+                )
+                items = [SpeechCandidateItem(**s) for s in speeches]
+                with st.spinner(f"Building Broad Summary across {len(items)} speeches..."):
+                    res = run_async(service.broad_speech_summary(req, speeches=items))
+                st.session_state["politician_speech_output"] = {"is_broad": True, "summary": res["summary"]}
+            except ServiceError as exc:
+                st.error(exc.detail)
+    else:
+        st.caption("Ordered chronologically from most recent to oldest:")
+        labels = []
+        for idx, sp in enumerate(speeches):
+            venue = f" — {sp['venue_or_event']}" if sp.get("venue_or_event") else ""
+            labels.append(f"{idx + 1}. {sp.get('date', 'Unknown')} · {sp.get('title', 'Speech')}{venue}")
+
+        selected_idx = st.selectbox(
+            "Choose a specific speech",
+            options=list(range(len(speeches))),
+            format_func=lambda i: labels[i],
+            key=f"pick_{key_ns}",
+        )
+        chosen = speeches[selected_idx]
+        if chosen.get("summary_snippet"):
+            st.caption(chosen["summary_snippet"])
+        if chosen.get("url"):
+            st.markdown(f"[Open speech source]({chosen['url']})")
+
+        if st.button("Summarize Selected Speech", type="primary", key=f"one_btn_{key_ns}"):
+            try:
+                req = SpeechSummarizeRequest(
+                    speech_url=chosen["url"],
+                    speaker=speaker,
+                    title=chosen.get("title"),
+                    date=chosen.get("date"),
+                    verify_claims=verify_claims,
+                    allow_search_fallback=True,
+                )
+                with st.spinner(f"Summarizing '{chosen.get('title', 'speech')}'..."):
+                    res = run_async(service.summarize_speech(req))
+                st.session_state["politician_speech_output"] = {"is_broad": False, "summary": res["summary"]}
+            except (ValidationError, ServiceError) as exc:
+                st.error(getattr(exc, "detail", str(exc)))
+
+    output = st.session_state.get("politician_speech_output")
+    if output:
+        _render_speech_summary_output(
+            output["summary"], active_lang, is_broad=output.get("is_broad", False)
+        )
+
+
 def _render_person_action_row(
     name: str,
     party: str | None,
@@ -235,7 +403,7 @@ def _render_person_action_row(
     rq: dict[str, Any] | None,
     key_prefix: str,
 ) -> None:
-    c1, c2, c3 = st.columns([3, 1, 1])
+    c1, c2, c3, c4 = st.columns([3, 1, 1, 1])
     party_str = f" ({party})" if party else ""
     c1.markdown(f"**{name}**{party_str}")
     if subtitle:
@@ -259,6 +427,17 @@ def _render_person_action_row(
             st.session_state[f"cmp_office_{idx}"] = rq.get("office", "")
             st.session_state[f"cmp_cycle_{idx}"] = str(rq["cycle"]) if rq.get("cycle") else ""
             st.success(f"Added {rq['name']} to Compare tab.")
+    if rq and c4.button("🎙️ Speeches", key=f"sp_{key_prefix}"):
+        try:
+            with st.spinner(f"Finding speeches for {rq['name']}..."):
+                _load_speeches_for_candidate(
+                    rq["name"],
+                    state=rq.get("state"),
+                    office=rq.get("office"),
+                    from_ballot=True,
+                )
+        except ServiceError as exc:
+            st.error(exc.detail)
 
 
 # --- Tab 1: My Ballot & Representatives ---
@@ -439,71 +618,91 @@ with tab_ballot:
         st.markdown(f"### Candidate Brief: {br['candidate']['name']}")
         _render_candidate_report(br, active_lang)
 
+    if st.session_state.get("ballot_speech_active") and st.session_state.get("speech_candidate"):
+        st.divider()
+        st.markdown("### 🎙️ Speech Summarizer (from Ballot)")
+        st.caption("Also synced to the **🎙️ Speech Summarizer** tab.")
+        _render_politician_speech_panel("ballot", active_lang)
+
 # --- Tab 2: Speech Summarizer ---
 with tab_speech:
     st.subheader("Summarize a Political Speech")
-    input_mode = st.radio("Input Source", ["Paste Transcript", "Public Speech URL"], horizontal=True)
-    with st.form("speech_form"):
-        if input_mode == "Paste Transcript":
-            speech_text = st.text_area("Speech Transcript", height=220, placeholder="Paste full or partial speech transcript...")
-            speech_url = None
-        else:
-            speech_url = st.text_input("Public Speech URL", placeholder="https://...")
-            speech_text = None
-        mc1, mc2, mc3 = st.columns(3)
-        speaker = mc1.text_input("Speaker (optional)")
-        speech_title = mc2.text_input("Title / Event (optional)")
-        speech_date = mc3.text_input("Date (optional)", placeholder="YYYY-MM-DD")
-        verify_claims = st.checkbox("Verify factual claims with Google Search", value=False)
-        speech_submitted = st.form_submit_button("Summarize Speech", type="primary")
+    st.session_state.setdefault("speech_input_mode", "Politician / Ballot Candidate")
+    input_mode = st.radio(
+        "Input Source",
+        ["Politician / Ballot Candidate", "Paste Transcript", "Public Speech URL"],
+        horizontal=True,
+        key="speech_input_mode",
+    )
 
-    if speech_submitted:
-        try:
-            req = SpeechSummarizeRequest(
-                text=speech_text.strip() if speech_text else None,
-                speech_url=speech_url.strip() if speech_url else None,
-                speaker=speaker.strip() or None,
-                title=speech_title.strip() or None,
-                date=speech_date.strip() or None,
-                verify_claims=verify_claims,
+    if input_mode == "Politician / Ballot Candidate":
+        preset_cand = st.session_state.get("speech_candidate") or {}
+        with st.form("politician_speech_search_form"):
+            sc1, sc2, sc3 = st.columns([2, 1, 2])
+            p_name = sc1.text_input(
+                "Politician / Candidate Name",
+                value=preset_cand.get("name", ""),
+                placeholder="Select from My Ballot or type a name...",
             )
-            with st.spinner("Analyzing speech..."):
-                res = run_async(service.summarize_speech(req))
-            summary = _translate_payload(res["summary"], active_lang)
-            st.markdown("### Overview")
-            st.write(summary.get("overview", ""))
+            p_state = sc2.text_input(
+                "State (optional, 2 letters)",
+                value=preset_cand.get("state") or "",
+                max_chars=2,
+                placeholder="CA",
+            )
+            p_topic = sc3.text_input(
+                "Topic Filter (optional)",
+                value=preset_cand.get("topic") or "",
+                placeholder="e.g. economy, healthcare",
+            )
+            find_submitted = st.form_submit_button("Find Speeches", type="primary")
 
-            c1, c2 = st.columns(2)
-            with c1:
-                st.markdown("**Main Themes**")
-                for t in summary.get("main_themes", []):
-                    st.markdown(f"- {t}")
-            with c2:
-                st.markdown("**Policy Proposals**")
-                for p in summary.get("policy_proposals", []):
-                    st.markdown(f"- {p}")
+        if find_submitted and p_name.strip():
+            try:
+                with st.spinner(f"Finding speeches for {p_name.strip()}..."):
+                    _load_speeches_for_candidate(
+                        p_name.strip(),
+                        state=p_state.strip().upper() or None,
+                        office=preset_cand.get("office"),
+                        topic=p_topic.strip() or None,
+                        from_ballot=False,
+                    )
+            except (ValidationError, ServiceError) as exc:
+                st.error(getattr(exc, "detail", str(exc)))
 
-            if summary.get("claims_and_quotes"):
-                st.markdown("### Key Claims & Quotes")
-                for item in summary["claims_and_quotes"]:
-                    st.markdown(f"- `{item['kind']}` **{item['claim']}**")
-                    if item.get("quote"):
-                        st.caption(f"Quote: “{item['quote']}”")
-                    if item.get("verification_context"):
-                        ctx = item["verification_context"]
-                        url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
-                        st.markdown(f"  - Context: {ctx}{url}")
+        _render_politician_speech_panel("tab", active_lang)
+    else:
+        with st.form("speech_form"):
+            if input_mode == "Paste Transcript":
+                speech_text = st.text_area("Speech Transcript", height=220, placeholder="Paste full or partial speech transcript...")
+                speech_url = None
+            else:
+                speech_url = st.text_input("Public Speech URL", placeholder="https://...")
+                speech_text = None
+            mc1, mc2, mc3 = st.columns(3)
+            speaker = mc1.text_input("Speaker (optional)")
+            speech_title = mc2.text_input("Title / Event (optional)")
+            speech_date = mc3.text_input("Date (optional)", placeholder="YYYY-MM-DD")
+            verify_claims = st.checkbox("Verify factual claims with Google Search", value=False)
+            speech_submitted = st.form_submit_button("Summarize Speech", type="primary")
 
-            if summary.get("omissions_and_caveats"):
-                st.markdown("**Omissions & Caveats**")
-                for o in summary["omissions_and_caveats"]:
-                    st.markdown(f"- {o}")
-
-            _render_sources(summary.get("sources", []))
-        except ValidationError as exc:
-            st.warning(exc.errors()[0]["msg"])
-        except ServiceError as exc:
-            st.error(exc.detail)
+        if speech_submitted:
+            try:
+                req = SpeechSummarizeRequest(
+                    text=speech_text.strip() if speech_text else None,
+                    speech_url=speech_url.strip() if speech_url else None,
+                    speaker=speaker.strip() or None,
+                    title=speech_title.strip() or None,
+                    date=speech_date.strip() or None,
+                    verify_claims=verify_claims,
+                )
+                with st.spinner("Analyzing speech..."):
+                    res = run_async(service.summarize_speech(req))
+                _render_speech_summary_output(res["summary"], active_lang, is_broad=False)
+            except ValidationError as exc:
+                st.warning(exc.errors()[0]["msg"])
+            except ServiceError as exc:
+                st.error(exc.detail)
 
 # --- Tab 3: Current Event Views ---
 with tab_views:
