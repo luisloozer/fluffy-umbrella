@@ -1039,3 +1039,262 @@ async def fetch_speech_text(client: httpx.AsyncClient, url: str) -> str:
             raise ValueError("Could not extract sufficient speech text from URL.")
         return extracted[:MAX_SPEECH_TEXT_CHARS]
     raise ValueError("Too many redirects while fetching speech URL.")
+
+
+# --- Multi-source official & public speech discovery APIs ---
+
+_ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}(?:-\d{2}(?:-\d{2})?)?)")
+
+
+def _clean_speaker_for_search(speaker: str) -> str:
+    """Normalize ALL-CAPS or Last, First names into a clean 'First Last' search string."""
+    cleaned = _flip_last_first(speaker).strip()
+    if cleaned.isupper():
+        cleaned = cleaned.title()
+    return " ".join(cleaned.split())
+
+
+def _normalize_date_str(raw: Any) -> str:
+    if isinstance(raw, list):
+        raw = raw[0] if raw else None
+    if not raw:
+        return "Unknown"
+    m = _ISO_DATE_PREFIX_RE.match(str(raw).strip())
+    return m.group(1) if m else "Unknown"
+
+
+async def _fetch_govinfo_speeches(
+    client: httpx.AsyncClient,
+    speaker: str,
+    topic: str | None,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Search GovInfo Congressional Record (CREC) & Presidential Documents (CPD) for speeches."""
+    api_key = get_secret("GOVINFO_API_KEY")
+    if not api_key:
+        return [], None
+
+    query_parts = [f'collection:(CREC OR CPD) "{speaker}"']
+    if topic:
+        query_parts.append(topic.strip())
+    payload = {
+        "query": " ".join(query_parts),
+        "pageSize": min(max(limit, 1), 15),
+        "offsetMark": "*",
+        "sorts": [{"field": "score", "sortOrder": "DESC"}],
+    }
+    try:
+        resp = await client.post(
+            "https://api.govinfo.gov/search",
+            headers={"X-Api-Key": api_key, "Content-Type": "application/json"},
+            json=payload,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        return [], f"GovInfo speech search unavailable ({type(exc).__name__})"
+
+    skip_titles = {"prayer", "pledge of allegiance", "daily digest", "the journal"}
+    items: list[dict[str, Any]] = []
+    for row in data.get("results", []):
+        title = (row.get("title") or "").strip()
+        if not title or title.casefold() in skip_titles:
+            continue
+        pkg = row.get("packageId")
+        gran = row.get("granuleId")
+        if pkg and gran:
+            url = f"https://www.govinfo.gov/content/pkg/{pkg}/html/{gran}.htm"
+        elif pkg:
+            url = f"https://www.govinfo.gov/app/details/{pkg}"
+        else:
+            continue
+        coll = (row.get("collectionCode") or "").upper()
+        venue = (
+            "Congressional Record (GovInfo)"
+            if coll == "CREC"
+            else "Compilation of Presidential Documents (GovInfo)"
+            if coll == "CPD"
+            else "GovInfo"
+        )
+        items.append(
+            {
+                "title": title,
+                "date": _normalize_date_str(row.get("dateIssued")),
+                "venue_or_event": venue,
+                "url": url,
+                "summary_snippet": f"Official {venue} record ({pkg}).",
+                "source": "GovInfo",
+            }
+        )
+        if len(items) >= limit:
+            break
+    return items, None
+
+
+async def _fetch_internet_archive_speeches(
+    client: httpx.AsyncClient,
+    speaker: str,
+    topic: str | None,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Search Internet Archive for public political speeches, remarks, and transcripts (no key needed)."""
+    q_parts = [
+        f'("{speaker}")',
+        "(speech OR remarks OR address OR transcript)",
+        "mediatype:(texts OR audio OR movies)",
+    ]
+    if topic:
+        q_parts.append(f'("{topic.strip()}")')
+
+    params: list[tuple[str, str | int]] = [
+        ("q", " AND ".join(q_parts)),
+        ("fl[]", "identifier"),
+        ("fl[]", "title"),
+        ("fl[]", "date"),
+        ("fl[]", "creator"),
+        ("fl[]", "description"),
+        ("rows", min(max(limit, 1), 10)),
+        ("output", "json"),
+    ]
+    try:
+        resp = await client.get("https://archive.org/advancedsearch.php", params=params)
+        resp.raise_for_status()
+        docs = (resp.json().get("response") or {}).get("docs") or []
+    except (httpx.HTTPError, ValueError) as exc:
+        return [], f"Internet Archive speech search unavailable ({type(exc).__name__})"
+
+    items: list[dict[str, Any]] = []
+    for doc in docs:
+        ident = doc.get("identifier")
+        raw_title = doc.get("title")
+        title = (raw_title[0] if isinstance(raw_title, list) else raw_title or "").strip()
+        if not ident or not title:
+            continue
+        creator = doc.get("creator")
+        creator_str = ", ".join(creator) if isinstance(creator, list) else str(creator or "")
+        desc = doc.get("description")
+        desc_str = " ".join(desc) if isinstance(desc, list) else str(desc or "")
+        if not (_name_matches(speaker, title) or _name_matches(speaker, creator_str) or _name_matches(speaker, desc_str)):
+            continue
+        snippet = re.sub(r"<[^>]+>", " ", desc_str)
+        snippet = " ".join(snippet.split())[:220] or None
+        items.append(
+            {
+                "title": title,
+                "date": _normalize_date_str(doc.get("date")),
+                "venue_or_event": "Internet Archive",
+                "url": f"https://archive.org/details/{ident}",
+                "summary_snippet": snippet,
+                "source": "Internet Archive",
+            }
+        )
+        if len(items) >= limit:
+            break
+    return items, None
+
+
+async def _fetch_federal_register_speeches(
+    client: httpx.AsyncClient,
+    speaker: str,
+    topic: str | None,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Search Federal Register Presidential Documents (PRESDOCU) for official remarks/proclamations."""
+    term = f"{speaker} {topic.strip()}".strip() if topic else speaker
+    params: list[tuple[str, str | int]] = [
+        ("conditions[term]", term),
+        ("conditions[type][]", "PRESDOCU"),
+        ("per_page", min(max(limit, 1), 5)),
+        ("order", "newest"),
+        ("fields[]", "title"),
+        ("fields[]", "abstract"),
+        ("fields[]", "html_url"),
+        ("fields[]", "publication_date"),
+        ("fields[]", "president"),
+    ]
+    try:
+        resp = await client.get("https://www.federalregister.gov/api/v1/documents.json", params=params)
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+    except (httpx.HTTPError, ValueError) as exc:
+        return [], f"Federal Register speech search unavailable ({type(exc).__name__})"
+
+    items: list[dict[str, Any]] = []
+    for doc in results:
+        title = (doc.get("title") or "").strip()
+        url = (doc.get("html_url") or "").strip()
+        if not title or not url:
+            continue
+        pres_name = (doc.get("president") or {}).get("name") or ""
+        abstract = doc.get("abstract") or ""
+        if not (_name_matches(speaker, pres_name) or _name_matches(speaker, title)):
+            continue
+        items.append(
+            {
+                "title": title,
+                "date": _normalize_date_str(doc.get("publication_date")),
+                "venue_or_event": "Federal Register (Presidential Documents)",
+                "url": url,
+                "summary_snippet": " ".join(str(abstract).split())[:220] or None,
+                "source": "Federal Register",
+            }
+        )
+    return items, None
+
+
+async def fetch_official_speeches(
+    client: httpx.AsyncClient,
+    cache: CacheStore,
+    speaker: str,
+    *,
+    state: str | None = None,
+    office: str | None = None,
+    topic: str | None = None,
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Query official/public APIs (GovInfo CREC/CPD, Internet Archive, Federal Register) for speeches."""
+    clean_speaker = _clean_speaker_for_search(speaker)
+    if not clean_speaker:
+        return {"speeches": [], "sources_used": [], "errors": []}
+
+    cache_key = f"{clean_speaker.casefold()}|{(topic or '').casefold().strip()}|{limit}"
+
+    async def _load() -> dict[str, Any]:
+        gov_res, ia_res, fr_res = await asyncio.gather(
+            _fetch_govinfo_speeches(client, clean_speaker, topic, limit),
+            _fetch_internet_archive_speeches(client, clean_speaker, topic, limit),
+            _fetch_federal_register_speeches(client, clean_speaker, topic, limit),
+        )
+        speeches: list[dict[str, Any]] = []
+        sources_used: list[str] = []
+        errors: list[str] = []
+        seen_urls: set[str] = set()
+
+        for items, err in (gov_res, fr_res, ia_res):
+            if err:
+                errors.append(err)
+            for item in items:
+                url = (item.get("url") or "").strip()
+                if url and url in seen_urls:
+                    continue
+                if url:
+                    seen_urls.add(url)
+                src = item.pop("source", None)
+                if src and src not in sources_used:
+                    sources_used.append(src)
+                speeches.append(item)
+
+        return {
+            "speeches": speeches[:limit],
+            "sources_used": sources_used,
+            "errors": errors,
+        }
+
+    result, _ = await cache.get_or_compute(
+        "speech_api:v1",
+        cache_key,
+        RECORDS_TTL_SECONDS,
+        _load,
+        should_cache=lambda v: bool(v.get("speeches")),
+    )
+    return result
