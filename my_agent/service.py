@@ -18,7 +18,6 @@ if __package__:
     from .fec_tools import get_candidate_finances, search_candidates
     from .federal_register_tools import search_federal_register
     from .govinfo_tools import list_recent_govinfo_packages
-    from .libretranslate_tools import translate_text as libre_translate_text
     from .openstates_tools import find_state_legislators, search_state_bills
     from .retrieval import (
         fetch_ballot,
@@ -40,6 +39,7 @@ if __package__:
         StateBillsQuery,
         TranslationRequest,
     )
+    from .translator_tools import translate_text as free_translate_text
 else:
     from agents import CivicAgentEngine, create_genai_client
     from cache import CacheStore
@@ -48,7 +48,6 @@ else:
     from fec_tools import get_candidate_finances, search_candidates
     from federal_register_tools import search_federal_register
     from govinfo_tools import list_recent_govinfo_packages
-    from libretranslate_tools import translate_text as libre_translate_text
     from openstates_tools import find_state_legislators, search_state_bills
     from retrieval import (
         fetch_ballot,
@@ -70,6 +69,7 @@ else:
         StateBillsQuery,
         TranslationRequest,
     )
+    from translator_tools import translate_text as free_translate_text
 
 T = TypeVar("T")
 
@@ -172,9 +172,7 @@ class CivicService:
             return "cloud_translate"
         if self.engine is not None:
             return "gemini"
-        if get_secret("LIBRETRANSLATE_URL"):
-            return "libretranslate"
-        return None
+        return "free_translator"
 
     def health(self) -> dict[str, Any]:
         provider = self._translate_provider()
@@ -187,7 +185,7 @@ class CivicService:
             "congress_configured": bool(get_secret("CONGRESS_API_KEY")),
             "openstates_configured": bool(get_secret("OPENSTATES_API_KEY")),
             "govinfo_configured": bool(get_secret("GOVINFO_API_KEY")),
-            "libretranslate_configured": bool(get_secret("LIBRETRANSLATE_URL")),
+            "free_translator_configured": True,
             "translate_configured": provider is not None,
             "translate_provider": provider,
             "cache": self.cache.stats(),
@@ -494,13 +492,12 @@ class CivicService:
         )
         return [t.translated_text for t in resp.translations]
 
-    async def _libretranslate_batch(self, texts: list[str], language: str) -> list[str]:
-        target = language.split("-")[0].lower()
+    async def _free_translate_batch(self, texts: list[str], language: str) -> list[str]:
         results: list[str] = []
         for text in texts:
-            res = await asyncio.to_thread(libre_translate_text, text, target, "en")
+            res = await asyncio.to_thread(free_translate_text, text, language, "en")
             if res.get("status") != "success":
-                raise RuntimeError(res.get("message", "LibreTranslate failed"))
+                raise RuntimeError(res.get("message", "Free translation failed"))
             results.append(res["translation"])
         return results
 
@@ -509,12 +506,6 @@ class CivicService:
             return {"translations": [], "provider": self._translate_provider(), "cached": True}
 
         project = get_secret("GOOGLE_CLOUD_PROJECT")
-        libre_url = get_secret("LIBRETRANSLATE_URL")
-        if not project and self.engine is None and not libre_url:
-            raise ServiceError(
-                503,
-                "Translation not configured. Set GOOGLE_API_KEY, GOOGLE_CLOUD_PROJECT, or LIBRETRANSLATE_URL.",
-            )
 
         # Deduplicate while preserving order and check cache per string first.
         unique_texts = list(dict.fromkeys(t for t in texts if t.strip()))
@@ -552,15 +543,12 @@ class CivicService:
                 except Exception:
                     translated_missing = None
 
-            if translated_missing is None and libre_url:
-                try:
-                    translated_missing = await self._libretranslate_batch(missing, language)
-                    provider = "libretranslate"
-                except Exception:
-                    translated_missing = None
-
             if translated_missing is None:
-                raise ServiceError(503, "Translation unavailable")
+                try:
+                    translated_missing = await self._free_translate_batch(missing, language)
+                    provider = "free_translator"
+                except Exception as exc:
+                    raise ServiceError(503, "Translation unavailable") from exc
 
             for src_text, dst_text in zip(missing, translated_missing):
                 resolved[src_text] = dst_text
