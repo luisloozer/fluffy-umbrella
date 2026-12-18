@@ -87,6 +87,29 @@ class SpeechSearchRequest(BaseModel):
     topic: str | None = Field(default=None, min_length=2, max_length=200)
     limit: int = Field(default=10, ge=1, le=20)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            cleaned = dict(data)
+            speaker = cleaned.get("speaker")
+            if isinstance(speaker, str):
+                cleaned["speaker"] = speaker.strip()[:100]
+            office = cleaned.get("office")
+            if isinstance(office, str):
+                office = office.strip()
+                cleaned["office"] = office[:100] if len(office) >= 2 else None
+            topic = cleaned.get("topic")
+            if isinstance(topic, str):
+                topic = topic.strip()
+                cleaned["topic"] = topic[:200] if len(topic) >= 2 else None
+            state = cleaned.get("state")
+            if isinstance(state, str):
+                state = state.strip().upper()
+                cleaned["state"] = state if len(state) == 2 else None
+            return cleaned
+        return data
+
 
 class BroadSpeechSummaryRequest(BaseModel):
     """Produce a Broad Summary across all discovered public speeches for a politician."""
@@ -278,8 +301,20 @@ class SpeechCandidateItem(BaseModel):
     title: str
     date: str = Field(description="ISO date YYYY-MM-DD when known, else YYYY-MM, YYYY, or Unknown.")
     venue_or_event: str | None = None
-    url: str
+    url: str = ""
     summary_snippet: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_nullable_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            cleaned = dict(data)
+            if cleaned.get("url") is None:
+                cleaned["url"] = ""
+            if not cleaned.get("date"):
+                cleaned["date"] = "Unknown"
+            return cleaned
+        return data
 
 
 class SpeechListResult(BaseModel):
