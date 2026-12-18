@@ -159,6 +159,23 @@ def sort_speeches_newest_first(speeches: list[SpeechCandidateItem]) -> list[Spee
     return sorted(speeches, key=_key, reverse=True)
 
 
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+_FALLBACK_GEMINI_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+)
+
+
+def _is_model_not_found_error(exc: Exception) -> bool:
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if code == 404:
+        return True
+    msg = str(exc).casefold()
+    return "404" in msg or ("not found" in msg and ("model" in msg or "models/" in msg))
+
+
 class CivicAgentEngine:
     """Lightweight async Gemini engine supporting grounded synthesis and legislative tool calling."""
 
@@ -172,6 +189,8 @@ class CivicAgentEngine:
         self._client = client
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._timeout = timeout_seconds
+        self._resolved_search_model: str | None = None
+        self._resolved_synth_model: str | None = None
         self._tool_map: dict[str, Callable[..., Any]] = {fn.__name__: fn for fn in CIVIC_TOOLS}
         self._tool_declarations = [
             types.FunctionDeclaration.from_callable(client=self._client, callable=fn)
@@ -180,43 +199,129 @@ class CivicAgentEngine:
 
     @property
     def search_model(self) -> str:
-        return get_secret("GEMINI_MODEL", "gemini-flash-latest")
+        return self._resolved_search_model or get_secret("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
 
     @property
     def synth_model(self) -> str:
-        return get_secret("GEMINI_SYNTH_MODEL") or self.search_model
+        return self._resolved_synth_model or get_secret("GEMINI_SYNTH_MODEL") or self.search_model
+
+    async def _discover_available_models(self) -> list[str]:
+        """List active Gemini models supporting generateContent when a configured model returns 404."""
+        list_fn = getattr(getattr(self._client.aio, "models", None), "list", None)
+        if list_fn is None:
+            return []
+        try:
+            pager = await asyncio.wait_for(list_fn(), timeout=15.0)
+            discovered: list[str] = []
+            async def _collect() -> None:
+                if hasattr(pager, "__aiter__"):
+                    async for m in pager:
+                        _append_if_usable(m)
+                else:
+                    for m in pager:
+                        _append_if_usable(m)
+
+            def _append_if_usable(m: Any) -> None:
+                name = (getattr(m, "name", None) or "").removeprefix("models/")
+                if not name or "gemini" not in name.casefold():
+                    return
+                actions = getattr(m, "supported_actions", None) or getattr(
+                    m, "supported_generation_methods", None
+                ) or []
+                if actions and not any("generatecontent" in str(a).casefold() for a in actions):
+                    return
+                if name not in discovered:
+                    discovered.append(name)
+
+            await _collect()
+            # Prefer flash models first.
+            discovered.sort(key=lambda n: (0 if "flash" in n.casefold() else 1, n))
+            return discovered
+        except Exception:
+            return []
+
+    async def _generate_content(
+        self,
+        *,
+        role: str,
+        contents: Any,
+        config: types.GenerateContentConfig,
+    ) -> Any:
+        primary = self.search_model if role == "search" else self.synth_model
+        candidates: list[str] = [primary]
+        for fb in _FALLBACK_GEMINI_MODELS:
+            if fb not in candidates:
+                candidates.append(fb)
+
+        async def _call(model_name: str) -> Any:
+            async with self._semaphore:
+                return await asyncio.wait_for(
+                    self._client.aio.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=config,
+                    ),
+                    timeout=self._timeout,
+                )
+
+        last_exc: Exception | None = None
+        tried: set[str] = set()
+        for model_name in candidates:
+            tried.add(model_name)
+            try:
+                resp = await _call(model_name)
+                if role == "search":
+                    self._resolved_search_model = model_name
+                else:
+                    self._resolved_synth_model = model_name
+                return resp
+            except Exception as exc:
+                last_exc = exc
+                if not _is_model_not_found_error(exc):
+                    raise
+
+        for model_name in await self._discover_available_models():
+            if model_name in tried:
+                continue
+            tried.add(model_name)
+            try:
+                resp = await _call(model_name)
+                if role == "search":
+                    self._resolved_search_model = model_name
+                else:
+                    self._resolved_synth_model = model_name
+                return resp
+            except Exception as exc:
+                last_exc = exc
+                if not _is_model_not_found_error(exc):
+                    raise
+
+        assert last_exc is not None
+        raise last_exc
 
     async def _grounded_gather(self, prompt: str) -> tuple[str, list[dict[str, str]]]:
-        async with self._semaphore:
-            resp = await asyncio.wait_for(
-                self._client.aio.models.generate_content(
-                    model=self.search_model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=NEUTRALITY_RULES,
-                        temperature=0.1,
-                        tools=[types.Tool(google_search=types.GoogleSearch())],
-                    ),
-                ),
-                timeout=self._timeout,
-            )
+        resp = await self._generate_content(
+            role="search",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=NEUTRALITY_RULES,
+                temperature=0.1,
+                tools=[types.Tool(google_search=types.GoogleSearch())],
+            ),
+        )
         return (resp.text or "").strip(), _extract_grounding_sources(resp)
 
     async def _synthesize(self, prompt: str, schema: type[SchemaT]) -> SchemaT:
-        async with self._semaphore:
-            resp = await asyncio.wait_for(
-                self._client.aio.models.generate_content(
-                    model=self.synth_model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=NEUTRALITY_RULES,
-                        temperature=0.1,
-                        response_mime_type="application/json",
-                        response_schema=schema,
-                    ),
-                ),
-                timeout=self._timeout,
-            )
+        resp = await self._generate_content(
+            role="synth",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=NEUTRALITY_RULES,
+                temperature=0.1,
+                response_mime_type="application/json",
+                response_schema=schema,
+            ),
+        )
         return _parse_schema(resp, schema)
 
     async def _run_grounded_pipeline(
@@ -631,15 +736,11 @@ class CivicAgentEngine:
         )
 
         for _ in range(max_steps):
-            async with self._semaphore:
-                resp = await asyncio.wait_for(
-                    self._client.aio.models.generate_content(
-                        model=self.search_model,
-                        contents=contents,
-                        config=config,
-                    ),
-                    timeout=self._timeout,
-                )
+            resp = await self._generate_content(
+                role="search",
+                contents=contents,
+                config=config,
+            )
 
             candidates = getattr(resp, "candidates", None) or []
             if not candidates or not getattr(candidates[0], "content", None):
