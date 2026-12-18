@@ -10,15 +10,21 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import agent
-from agents import CivicAgentEngine
+from agents import CivicAgentEngine, sort_speeches_newest_first
 from config import get_secret
 from language_tools import collect_glossary_guidance, get_translation_glossary
 from main import app
 from schemas import (
+    BroadSpeechSummary,
+    BroadSpeechSummaryRequest,
     CivicAssistantRequest,
     FederalBillQuery,
     FederalRegisterQuery,
     GovInfoQuery,
+    SpeechCandidateItem,
+    SpeechListResult,
+    SpeechSearchRequest,
+    SpeechSummary,
     StateBillsQuery,
     TranslationBatch,
 )
@@ -146,6 +152,91 @@ class MergedCompatibilityTests(unittest.TestCase):
             res = translate_text("Hello", "es")
             self.assertEqual(res["status"], "success")
             self.assertEqual(res["translation"], "Hola")
+
+    def test_speech_sorting_most_recent_to_oldest(self) -> None:
+        items = [
+            SpeechCandidateItem(title="Old Speech", date="2023-04-10", url="https://example.com/1"),
+            SpeechCandidateItem(title="Unknown Date", date="Unknown", url="https://example.com/0"),
+            SpeechCandidateItem(title="Newest Speech", date="2026-11-02", url="https://example.com/3"),
+            SpeechCandidateItem(title="Mid Speech", date="2025-07", url="https://example.com/2"),
+        ]
+        ordered = sort_speeches_newest_first(items)
+        self.assertEqual(
+            [x.title for x in ordered],
+            ["Newest Speech", "Mid Speech", "Old Speech", "Unknown Date"],
+        )
+
+    def test_discover_speeches_and_broad_summary(self) -> None:
+        import asyncio
+
+        unsorted = SpeechListResult(
+            speaker="Jane Doe",
+            speeches=[
+                SpeechCandidateItem(title="Spring Remarks", date="2025-03-01", url="https://example.com/s1"),
+                SpeechCandidateItem(title="Fall Keynote", date="2026-09-15", url="https://example.com/s2"),
+            ],
+        )
+        broad = BroadSpeechSummary(
+            speaker="Jane Doe",
+            overview="Consistent focus on infrastructure and workforce training.",
+            speeches_covered=unsorted.speeches,
+            main_themes=["Infrastructure", "Workforce"],
+        )
+        responses = [
+            SimpleNamespace(text="notes1", candidates=[]),
+            SimpleNamespace(parsed=unsorted),
+            SimpleNamespace(text="notes2", candidates=[]),
+            SimpleNamespace(parsed=broad),
+        ]
+        fake_client = _FakeGenAIClient(responses)
+        engine = CivicAgentEngine(fake_client)  # type: ignore[arg-type]
+
+        found = asyncio.run(engine.discover_speeches("Jane Doe", state="CA"))
+        self.assertEqual([s.title for s in found.speeches], ["Fall Keynote", "Spring Remarks"])
+
+        summary = asyncio.run(engine.summarize_all_speeches("Jane Doe", found.speeches))
+        self.assertEqual([s.title for s in summary.speeches_covered], ["Fall Keynote", "Spring Remarks"])
+        self.assertIn("infrastructure", summary.overview.lower())
+
+    def test_service_speech_search_fallback_when_scrape_blocked(self) -> None:
+        import asyncio
+
+        fallback_summary = SpeechSummary(
+            speaker="Jane Doe",
+            title="Fall Keynote",
+            date="2026-09-15",
+            overview="Grounded search fallback summary.",
+        )
+        fake_client = _FakeGenAIClient([
+            SimpleNamespace(text="notes", candidates=[]),
+            SimpleNamespace(parsed=fallback_summary),
+        ])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = CivicService(db_path=Path(tmpdir) / "test.db")
+
+            async def _run() -> dict:
+                await svc.startup()
+                svc.engine = CivicAgentEngine(fake_client)  # type: ignore[arg-type]
+                try:
+                    with patch("service.fetch_speech_text", side_effect=ValueError("Blocked")):
+                        from schemas import SpeechSummarizeRequest
+
+                        return await svc.summarize_speech(
+                            SpeechSummarizeRequest(
+                                speech_url="https://example.com/blocked",
+                                speaker="Jane Doe",
+                                title="Fall Keynote",
+                                date="2026-09-15",
+                                allow_search_fallback=True,
+                            )
+                        )
+                finally:
+                    await svc.shutdown()
+
+            res = asyncio.run(_run())
+            self.assertTrue(res.get("fallback_used"))
+            self.assertEqual(res["summary"]["overview"], "Grounded search fallback summary.")
 
 
 if __name__ == "__main__":
