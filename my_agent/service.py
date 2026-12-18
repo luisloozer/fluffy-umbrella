@@ -582,7 +582,9 @@ class CivicService:
                     verify_claims=q.verify_claims,
                 )
             except Exception as exc:
-                raise ServiceError(502, "Broad speech summarization failed.") from exc
+                raise ServiceError(
+                    502, f"Broad speech summarization failed ({_describe_exception(exc)})."
+                ) from exc
             return {
                 "summary": summary.model_dump(),
                 "speeches_count": len(speeches),
