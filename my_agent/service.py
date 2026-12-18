@@ -24,6 +24,7 @@ if __package__:
     from .govinfo_tools import list_recent_govinfo_packages
     from .openstates_tools import find_state_legislators, search_state_bills
     from .retrieval import (
+        clean_transcript_text,
         fetch_ballot,
         fetch_civic_elections,
         fetch_official_records,
@@ -46,6 +47,7 @@ if __package__:
         FederalBillQuery,
         FederalRegisterQuery,
         GovInfoQuery,
+        IssueViewSection,
         SpeechCandidateItem,
         SpeechClaim,
         SpeechListResult,
@@ -66,6 +68,7 @@ else:
     from govinfo_tools import list_recent_govinfo_packages
     from openstates_tools import find_state_legislators, search_state_bills
     from retrieval import (
+        clean_transcript_text,
         fetch_ballot,
         fetch_civic_elections,
         fetch_official_records,
@@ -88,6 +91,7 @@ else:
         FederalBillQuery,
         FederalRegisterQuery,
         GovInfoQuery,
+        IssueViewSection,
         SpeechCandidateItem,
         SpeechClaim,
         SpeechListResult,
@@ -133,7 +137,7 @@ def _describe_exception(exc: Exception) -> str:
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _WORD_RE = re.compile(r"[a-z]{3,}")
 _BOILERPLATE_RE = re.compile(
-    r"(cookie|privacy policy|skip to|javascript|subscribe|sign up|all rights reserved|menu|navigation|copyright)",
+    r"(cookie|privacy policy|skip to|javascript|subscribe|sign up|all rights reserved|menu|navigation|copyright|topic frequency|sponsor:|volunteer about blog|donate contact)",
     re.IGNORECASE,
 )
 _VIEWPOINT_KEYWORDS = {
@@ -153,7 +157,7 @@ _STOPWORDS = {
 
 def _extract_viewpoint_sentences(text: str, max_sentences: int = 6) -> list[str]:
     """Score and return high-signal policy/viewpoint sentences in original order."""
-    clean = " ".join(text.split())
+    clean = " ".join(clean_transcript_text(text).split())
     if not clean:
         return []
     raw_sentences = _SENTENCE_SPLIT_RE.split(clean)
@@ -204,22 +208,137 @@ def _compose_views_paragraph(speaker: str | None, sentences: list[str], fallback
 
 
 _ISSUE_BUCKETS: dict[str, tuple[str, ...]] = {
-    "Economy & Jobs": ("economy", "jobs", "inflation", "workers", "wages", "small business", "growth", "tariff", "tariffs", "prices"),
-    "Healthcare": ("healthcare", "health care", "medicare", "medicaid", "prescription", "drug", "hospitals", "insurance"),
-    "Taxes & Budget": ("tax", "taxes", "budget", "deficit", "spending", "funding", "billion", "million", "appropriation"),
-    "Climate & Energy": ("climate", "energy", "clean", "emissions", "grid", "oil", "gas", "renewable", "solar"),
-    "Immigration & Border": ("immigration", "border", "asylum", "migrants", "citizenship", "visa", "security"),
-    "Democracy & Rights": ("democracy", "voting", "rights", "constitution", "freedom", "court", "justice", "equality"),
-    "Education & Families": ("education", "schools", "students", "teachers", "families", "childcare", "college"),
-    "Foreign Policy & Security": ("defense", "military", "veterans", "ukraine", "israel", "china", "nato", "foreign", "allies"),
+    "Economy, inflation, and affordability": (
+        "economy", "economic", "jobs", "inflation", "affordability", "cost", "costs", "prices",
+        "workers", "wages", "small business", "growth", "housing", "groceries", "tariff", "tariffs",
+        "regulation", "regulations", "opportunity", "american dream",
+    ),
+    "Government spending and national debt": (
+        "spending", "debt", "deficit", "budget", "fiscal", "tax", "taxes", "trillion", "billion",
+        "borrowing", "waste", "balanced budget", "appropriation", "appropriations",
+    ),
+    "Immigration, elections, and election security": (
+        "immigration", "border", "asylum", "migrants", "election", "elections", "voting", "voter",
+        "ballot", "save america", "interference", "citizenship",
+    ),
+    "Foreign policy and national security": (
+        "china", "ccp", "russia", "ukraine", "iran", "israel", "nato", "defense", "military",
+        "national security", "foreign", "allies", "sanctions", "taiwan", "veterans",
+    ),
+    "Healthcare and government programs": (
+        "healthcare", "health care", "medicare", "medicaid", "prescription", "drug", "hospitals",
+        "insurance", "social security", "fraud", "caregivers", "patients",
+    ),
+    "Government accountability and congressional reform": (
+        "accountability", "reform", "lobbying", "stock trading", "ethics", "transparency",
+        "oversight", "bureaucracy", "congress", "senate", "house", "constitution",
+    ),
+    "Energy, climate, and infrastructure": (
+        "climate", "energy", "clean", "emissions", "grid", "oil", "gas", "renewable", "solar",
+        "infrastructure", "disaster", "daylight", "sunshine",
+    ),
+    "Education, families, and communities": (
+        "education", "schools", "students", "teachers", "families", "childcare", "college",
+        "parents", "youth", "community",
+    ),
 }
+
+
+def _default_attribution_note(speaker: str | None) -> str:
+    who = speaker or "the speaker"
+    return (
+        f"An important distinction: these are {who}'s stated positions, priorities, and political or "
+        "economic arguments drawn from public speeches and official releases, not independently "
+        "established causal explanations of every policy outcome."
+    )
+
+
+def _build_extractive_issue_sections(
+    speaker: str | None,
+    speeches: list[SpeechCandidateItem],
+    combined_text: str,
+    max_sections: int = 6,
+) -> tuple[list[IssueViewSection], list[str]]:
+    """Build structured lettered IssueViewSection items and overall_positions when cloud LLMs are offline."""
+    who = speaker or "The speaker"
+    clean = " ".join(clean_transcript_text(combined_text).split())
+    sentences = [
+        s.strip()
+        for s in _SENTENCE_SPLIT_RE.split(clean)
+        if 45 <= len(s.strip()) <= 360 and not _BOILERPLATE_RE.search(s) and "http" not in s.casefold()
+    ]
+
+    scored_buckets: list[tuple[int, str, list[str], list[SpeechCandidateItem]]] = []
+    for topic_label, kws in _ISSUE_BUCKETS.items():
+        matched_sents: list[str] = []
+        hit_count = 0
+        for s in sentences:
+            low = s.casefold()
+            if any(re.search(rf"\b{re.escape(kw)}\b", low) for kw in kws):
+                hit_count += 1
+                cleaned_s = s.replace('"', "").replace("“", "").replace("”", "").strip()
+                if cleaned_s not in matched_sents:
+                    matched_sents.append(cleaned_s)
+        matched_speeches: list[SpeechCandidateItem] = []
+        for sp in speeches:
+            blob = f"{sp.title} {sp.summary_snippet or ''}".casefold()
+            if any(re.search(rf"\b{re.escape(kw)}\b", blob) for kw in kws):
+                hit_count += 2
+                matched_speeches.append(sp)
+        if hit_count > 0 and (matched_sents or matched_speeches):
+            scored_buckets.append((hit_count, topic_label, matched_sents[:4], matched_speeches[:3]))
+
+    scored_buckets.sort(key=lambda x: x[0], reverse=True)
+    sections: list[IssueViewSection] = []
+    overall: list[str] = []
+    letters = "ABCDEFGH"
+
+    for idx, (_, topic_label, sents, sps) in enumerate(scored_buckets[:max_sections]):
+        letter = letters[idx]
+        lead_focus = topic_label.lower()
+        if sents:
+            thesis = f"In recent public remarks addressing {lead_focus}, {who} emphasizes: {sents[0]}"
+        elif sps:
+            thesis = f"{who} has addressed {lead_focus} across {len(sps)} recent public statement(s), including \"{sps[0].title}\"."
+        else:
+            continue
+
+        args = sents[1:4] if len(sents) > 1 else [
+            clean_transcript_text(sp.summary_snippet or sp.title) for sp in sps[:3]
+        ]
+        examples: list[str] = []
+        urls: list[str] = []
+        for sp in sps[:2]:
+            d_part = f"On {sp.date}, " if sp.date and sp.date != "Unknown" else ""
+            v_part = f" ({sp.venue_or_event})" if sp.venue_or_event else ""
+            snip = clean_transcript_text(sp.summary_snippet or "")
+            detail = f" — {snip}" if snip and snip.casefold() != sp.title.casefold() else ""
+            examples.append(f"{d_part}in \"{sp.title}\"{v_part}{detail}")
+            if sp.url and sp.url not in urls:
+                urls.append(sp.url)
+
+        sections.append(
+            IssueViewSection(
+                heading=f"{letter}. {topic_label}",
+                subtitle="Major recurring theme" if idx == 0 else None,
+                thesis=thesis,
+                main_arguments=[a for a in args if a],
+                dated_examples=examples,
+                source_urls=urls,
+            )
+        )
+        short_label = topic_label.split(",")[0].split(" and ")[0].strip()
+        summary_point = args[0] if args else thesis
+        overall.append(f"{short_label}: {summary_point}")
+
+    return sections, overall
 
 
 def _estimate_views_from_keyword_context(
     text: str, speaker: str | None = None, max_views: int = 5
 ) -> list[str]:
     """Infer synthesized views on topics by inspecting the speaker's response immediately after mentioning key terms."""
-    clean = " ".join(text.split())
+    clean = " ".join(clean_transcript_text(text).split())
     if not clean:
         return []
     who = speaker or "The speaker"
@@ -283,6 +402,7 @@ def _coerce_summary_payload(raw: dict[str, Any], schema: type[Any]) -> dict[str,
     valid_src_types = {"official_record", "news", "speech_or_statement", "web"}
 
     for list_field in (
+        "overall_positions",
         "keyword_patterns",
         "current_event_views",
         "main_themes",
@@ -297,6 +417,49 @@ def _coerce_summary_payload(raw: dict[str, Any], schema: type[Any]) -> dict[str,
             data[list_field] = [val] if val.strip() else []
         elif isinstance(val, list):
             data[list_field] = [str(x).strip() for x in val if x is not None and str(x).strip()]
+
+    raw_sections = data.get("issue_sections")
+    norm_sections: list[dict[str, Any]] = []
+    letters = "ABCDEFGHIJ"
+    if isinstance(raw_sections, list):
+        for idx, sec in enumerate(raw_sections):
+            if not isinstance(sec, dict):
+                continue
+            heading = str(sec.get("heading") or sec.get("topic") or "").strip()
+            thesis = str(sec.get("thesis") or sec.get("summary") or "").strip()
+            if not heading and not thesis:
+                continue
+            if heading and not re.match(r"^[A-Z]\.\s+", heading):
+                heading = f"{letters[idx % len(letters)]}. {heading}"
+            raw_args = sec.get("main_arguments") or sec.get("arguments") or []
+            if isinstance(raw_args, str):
+                raw_args = [raw_args]
+            args = [str(a).strip() for a in raw_args if a is not None and str(a).strip()]
+            raw_ex = sec.get("dated_examples") or sec.get("examples") or []
+            if isinstance(raw_ex, str):
+                raw_ex = [raw_ex]
+            examples = [str(e).strip() for e in raw_ex if e is not None and str(e).strip()]
+            raw_urls = sec.get("source_urls") or []
+            if isinstance(raw_urls, str):
+                raw_urls = [raw_urls]
+            urls = [str(u).strip() for u in raw_urls if u is not None and str(u).strip()]
+            norm_sections.append(
+                {
+                    "heading": heading or f"{letters[idx % len(letters)]}. Policy Views",
+                    "subtitle": str(sec["subtitle"]).strip() if sec.get("subtitle") else None,
+                    "thesis": thesis or (args[0] if args else heading),
+                    "main_arguments": args,
+                    "dated_examples": examples,
+                    "source_urls": urls,
+                }
+            )
+    data["issue_sections"] = norm_sections
+
+    speaker_name = str(data.get("speaker") or "").strip() or None
+    if not data.get("attribution_note") or not str(data.get("attribution_note")).strip():
+        data["attribution_note"] = _default_attribution_note(speaker_name)
+    else:
+        data["attribution_note"] = str(data["attribution_note"]).strip()
 
     raw_claims = data.get("claims_and_quotes")
     norm_claims: list[dict[str, Any]] = []
@@ -445,6 +608,7 @@ class CivicService:
         self.engine: CivicAgentEngine | None = None
         self.translate_client: Any | None = None
         self.translate_lock: asyncio.Lock | None = None
+        self._last_groq_error: str | None = None
 
     async def startup(self) -> None:
         self.http = httpx.AsyncClient(
@@ -572,8 +736,9 @@ class CivicService:
                 except Exception as exc:
                     gemini_err = _describe_exception(exc)
             if views is None:
+                reasons = [r for r in (self._last_groq_error, gemini_err) if r]
                 raise ServiceError(
-                    502, f"Failed to synthesize current-event views ({gemini_err or 'AI unavailable'})."
+                    502, f"Failed to synthesize current-event views ({'; '.join(reasons) or 'AI unavailable'})."
                 )
             return {
                 "query": q.model_dump(),
@@ -582,36 +747,57 @@ class CivicService:
                 "notice": "Estimated views are synthesized from responses following mentions of this topic in retrieved sources.",
             }
 
-        data, cached = await self.cache.get_or_compute("views:v2", key, self.default_ttl, _compute)
+        data, cached = await self.cache.get_or_compute("views:v3", key, self.default_ttl, _compute)
         return {**data, "cached": cached}
 
     async def _groq_summarize_schema(
         self, prompt: str, schema: type[Any]
     ) -> Any | None:
-        """Fast primary/backup LLM summarization via Groq API (llama-3.3-70b-versatile -> llama-3.1-8b-instant)."""
+        """Fast primary/backup LLM summarization via Groq API with per-model TPM-safe token budgets."""
         api_key = get_secret("GROQ_API_KEY")
         if not api_key or self.http is None:
             return None
+        self._last_groq_error = None
         primary_model = get_secret("GROQ_MODEL", "llama-3.3-70b-versatile")
-        models = [primary_model]
-        if "llama-3.1-8b-instant" not in models:
-            models.append("llama-3.1-8b-instant")
+        # Per-model (model_id, max_input_chars, max_output_tokens) tuned below Groq free-tier TPM limits
+        # (12k TPM on llama-3.3-70b-versatile, 30k TPM on llama-4-scout, 6k TPM on llama-3.1-8b-instant).
+        model_budgets: list[tuple[str, int, int]] = [
+            (primary_model, 17_500, 2900),
+        ]
+        for fb_model, fb_chars, fb_toks in (
+            ("meta-llama/llama-4-scout-17b-16e-instruct", 24_000, 2900),
+            ("llama-3.1-8b-instant", 9_000, 1750),
+        ):
+            if all(m != fb_model for m, _, _ in model_budgets):
+                model_budgets.append((fb_model, fb_chars, fb_toks))
+
+        issue_sec_schema = (
+            '"issue_sections": [{"heading": "A. Economy, inflation, and affordability", '
+            '"subtitle": "Major recurring theme or null", '
+            '"thesis": "1-2 sentence core explanation of what the politician argues on this issue", '
+            '"main_arguments": ["clear third-person policy argument bullet 1", "argument bullet 2", "argument bullet 3"], '
+            '"dated_examples": ["In a Month Day, Year speech/statement/interview at Venue, argued/proposed ... (source domain)"], '
+            '"source_urls": ["https://..."]}], '
+            '"overall_positions": ["Economic policy: Reduce ...", "National security: ..."], '
+            '"attribution_note": "An important distinction: these are [Speaker]\'s stated positions and political/economic arguments (for example, ...), not independently established explanations of every cause.", '
+        )
 
         if schema is BroadSpeechSummary:
             template = (
-                '{"speaker": "string", "overview": "1-2 cohesive paragraphs stating their actual views", '
-                '"current_event_views": ["Topic (YYYY-MM): synthesized third-person view estimated from responses after mentioning this topic — NOT a raw quote"], '
+                '{"speaker": "string", "overview": "concise 1-paragraph executive summary of their core political views", '
+                + issue_sec_schema
+                + '"current_event_views": ["Topic: synthesized third-person view — NOT a raw quote"], '
                 '"main_themes": ["string"], "policy_proposals": ["string"], '
                 '"evolution_or_consistency": ["string"], '
-                '"claims_and_quotes": [{"claim": "string", "kind": "verifiable_fact_claim|policy_proposal|opinion_or_rhetoric", "quote": "string or null"}], '
+                '"claims_and_quotes": [{"claim": "string", "kind": "verifiable_fact_claim|policy_proposal|opinion_or_rhetoric", "quote": "short verbatim quote or null"}], '
                 '"omissions_and_caveats": ["string"], '
                 '"sources": [{"title": "string", "url": "string", "date": "YYYY-MM-DD or null", "source_type": "speech_or_statement"}]}'
             )
         elif schema is CurrentEventViewsReport:
             template = (
                 '{"politician": "string", "topic": "string", '
-                '"summary": "cohesive paragraph estimating their actual view on this topic from responses following key term mentions", '
-                '"dated_positions": [{"statement": "synthesized position explanation (not a bare quote)", "attribution": "source and date", "kind": "stated_position", "source_url": "string or null"}], '
+                '"summary": "cohesive multi-sentence synthesis of their stated arguments, proposals, and dated positions on this topic (with neutral attribution distinction)", '
+                '"dated_positions": [{"statement": "synthesized position explanation (not a bare quote)", "attribution": "source, venue, and date", "kind": "stated_position", "source_url": "string or null"}], '
                 '"stance_shifts_or_nuance": ["string"], '
                 '"related_actions": [{"statement": "string", "attribution": "string", "kind": "fact", "source_url": "string or null"}], '
                 '"missing_evidence": ["string"], '
@@ -619,25 +805,27 @@ class CivicService:
             )
         elif schema is ComparisonSynthesis:
             template = (
-                '{"overview": "balanced paragraph comparing each politician\'s estimated views", '
+                '{"overview": "balanced paragraph comparing each politician\'s stated priorities and arguments", '
                 '"shared_positions": ["string"], '
-                '"issue_comparisons": [{"issue": "string", "positions": [{"politician": "string", "position": "synthesized estimated view from responses after mentioning this issue", "source_urls": ["string"]}], "key_differences": "string", "evidence_gaps": "string or null"}], '
+                '"issue_comparisons": [{"issue": "string", "positions": [{"politician": "string", "position": "synthesized view explaining main arguments and dated proposals (not raw quotes)", "source_urls": ["string"]}], "key_differences": "string", "evidence_gaps": "string or null"}], '
                 '"record_contrasts": ["string"], "methodology_note": "string"}'
             )
         else:
             template = (
                 '{"speaker": "string or null", "title": "string or null", "date": "string or null", '
-                '"overview": "4-6 sentence cohesive paragraph stating their actual views", '
-                '"current_event_views": ["Topic: synthesized third-person view estimated from responses after mentioning this topic — NOT a raw quote"], '
+                '"overview": "4-6 sentence cohesive paragraph stating their actual views and arguments", '
+                + issue_sec_schema
+                + '"current_event_views": ["Topic: synthesized third-person view — NOT a raw quote"], '
                 '"main_themes": ["string"], "policy_proposals": ["string"], '
-                '"claims_and_quotes": [{"claim": "string", "kind": "verifiable_fact_claim|policy_proposal|opinion_or_rhetoric", "quote": "string or null"}], '
+                '"claims_and_quotes": [{"claim": "string", "kind": "verifiable_fact_claim|policy_proposal|opinion_or_rhetoric", "quote": "short verbatim quote or null"}], '
                 '"omissions_and_caveats": ["string"], '
                 '"sources": [{"title": "string", "url": "string", "date": "YYYY-MM-DD or null", "source_type": "speech_or_statement"}]}'
             )
 
         fence_re = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
-        for model in models:
+        for model, max_chars, max_toks in model_budgets:
+            trimmed_prompt = prompt[:max_chars]
             try:
                 resp = await self.http.post(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -648,33 +836,51 @@ class CivicService:
                     json={
                         "model": model,
                         "temperature": 0.1,
+                        "max_tokens": max_toks,
                         "response_format": {"type": "json_object"},
                         "messages": [
                             {
                                 "role": "system",
                                 "content": (
-                                    "You are a strictly neutral, non-partisan civic analyst. "
-                                    "Internally locate where the politician mentions key issue terms and analyze "
-                                    "their exact responses immediately following those mentions to estimate their actual "
-                                    "views on those topics. Write cohesive third-person prose views (NEVER raw quotes "
-                                    "or bare titles in overview or current_event_views). Return ONLY valid JSON matching:\n"
+                                    "You are a strictly neutral, non-partisan civic policy analyst. "
+                                    "Organize the politician's views on current events into thorough, well-structured "
+                                    "lettered issue sections (A., B., C., D., E., F....) with a clear thesis sentence, "
+                                    "bulleted main arguments synthesized from their substantive remarks on each topic, "
+                                    "and specific dated speech/statement/interview examples with venue/source attribution. "
+                                    "Never dump raw unedited transcript noise, navigation text, or bare speech titles as views. "
+                                    "Always distinguish stated political/economic arguments from independently established facts. "
+                                    "Return ONLY valid JSON matching:\n"
                                     f"{template}"
                                 ),
                             },
-                            {"role": "user", "content": prompt},
+                            {"role": "user", "content": trimmed_prompt},
                         ],
                     },
-                    timeout=18.0,
+                    timeout=20.0,
                 )
-                resp.raise_for_status()
+                if resp.status_code in (401, 403):
+                    self._last_groq_error = f"Groq API key rejected (HTTP {resp.status_code})"
+                    break
+                if resp.status_code >= 400:
+                    err_detail = ""
+                    try:
+                        err_detail = ((resp.json().get("error") or {}).get("message") or "")[:120]
+                    except Exception:
+                        err_detail = resp.text[:120]
+                    self._last_groq_error = f"Groq {model} HTTP {resp.status_code}" + (f": {err_detail}" if err_detail else "")
+                    continue
                 raw = (resp.json()["choices"][0]["message"]["content"] or "").strip()
                 cleaned = fence_re.sub("", raw).strip()
                 parsed_dict = json.loads(cleaned)
                 if isinstance(parsed_dict, dict):
                     if schema in (BroadSpeechSummary, SpeechSummary):
-                        return schema.model_validate(_coerce_summary_payload(parsed_dict, schema))
-                    return schema.model_validate(parsed_dict)
-            except Exception:
+                        validated = schema.model_validate(_coerce_summary_payload(parsed_dict, schema))
+                    else:
+                        validated = schema.model_validate(parsed_dict)
+                    self._last_groq_error = None
+                    return validated
+            except Exception as exc:
+                self._last_groq_error = f"Groq {model} failed ({type(exc).__name__})"
                 continue
         return None
 
@@ -713,9 +919,21 @@ class CivicService:
         provider_note: str,
         hf_paragraph: str | None = None,
     ) -> SpeechSummary:
-        sentences = _extract_viewpoint_sentences(speech_text, max_sentences=6)
+        clean_text = clean_transcript_text(speech_text)
+        sentences = _extract_viewpoint_sentences(clean_text, max_sentences=6)
         overview = hf_paragraph or _compose_views_paragraph(
             q.speaker, sentences, [q.title] if q.title else []
+        )
+        synthetic_items = [
+            SpeechCandidateItem(
+                title=q.title or "Speech",
+                date=q.date or "Unknown",
+                url=q.speech_url or "",
+                summary_snippet=overview[:240],
+            )
+        ]
+        sections, overall = _build_extractive_issue_sections(
+            q.speaker, synthetic_items, clean_text, max_sections=5
         )
         claims = [
             SpeechClaim(
@@ -745,8 +963,11 @@ class CivicService:
             title=q.title,
             date=q.date,
             overview=overview,
-            keyword_patterns=_extract_keyword_patterns(speech_text),
-            current_event_views=_estimate_views_from_keyword_context(speech_text, q.speaker),
+            issue_sections=sections,
+            overall_positions=overall,
+            attribution_note=_default_attribution_note(q.speaker),
+            keyword_patterns=_extract_keyword_patterns(clean_text),
+            current_event_views=_estimate_views_from_keyword_context(clean_text, q.speaker),
             main_themes=[s[:140] for s in sentences[:4]],
             policy_proposals=[c.claim for c in claims if c.kind == "policy_proposal"][:4],
             claims_and_quotes=claims,
@@ -764,21 +985,29 @@ class CivicService:
         hf_paragraph: str | None = None,
     ) -> BroadSpeechSummary:
         ordered = sort_speeches_newest_first(speeches)
-        combined_text = "\n".join(
-            (t.get("full_text") or t.get("excerpt") or "")
-            for t in transcripts
-            if (t.get("full_text") or t.get("excerpt"))
+        combined_text = clean_transcript_text(
+            "\n".join(
+                (t.get("full_text") or t.get("excerpt") or "")
+                for t in transcripts
+                if (t.get("full_text") or t.get("excerpt"))
+            )
         )
-        if len(combined_text.strip()) < 100:
-            combined_text = ". ".join(
+        snippet_text = clean_transcript_text(
+            ". ".join(
                 f"{s.title}. {s.summary_snippet or ''}" for s in ordered if s.title or s.summary_snippet
             )
-        sentences = _extract_viewpoint_sentences(combined_text, max_sentences=6)
+        )
+        rich_text = f"{combined_text}\n{snippet_text}".strip() if len(combined_text) >= 100 else snippet_text
+        sentences = _extract_viewpoint_sentences(rich_text, max_sentences=6)
         overview = hf_paragraph or _compose_views_paragraph(
             q.speaker, sentences, [s.title for s in ordered if s.title]
         )
+        sections, overall = _build_extractive_issue_sections(
+            q.speaker, ordered, rich_text, max_sections=6
+        )
         url_by_excerpt = [
-            (t.get("full_text") or t.get("excerpt") or "", t.get("url")) for t in transcripts
+            (clean_transcript_text(t.get("full_text") or t.get("excerpt") or ""), t.get("url"))
+            for t in transcripts
         ]
 
         def _find_url(sent: str) -> str | None:
@@ -824,8 +1053,11 @@ class CivicService:
             speaker=q.speaker,
             overview=overview,
             speeches_covered=ordered,
-            keyword_patterns=_extract_keyword_patterns(combined_text),
-            current_event_views=_estimate_views_from_keyword_context(combined_text, q.speaker),
+            issue_sections=sections,
+            overall_positions=overall,
+            attribution_note=_default_attribution_note(q.speaker),
+            keyword_patterns=_extract_keyword_patterns(rich_text),
+            current_event_views=_estimate_views_from_keyword_context(rich_text, q.speaker),
             main_themes=[s.title for s in ordered[:6]],
             policy_proposals=[c.claim for c in claims if c.kind == "policy_proposal"][:4],
             evolution_or_consistency=[],
@@ -893,27 +1125,31 @@ class CivicService:
             return {**data, "cached": cached}
 
         assert speech_text is not None
+        speech_text = clean_transcript_text(speech_text)
         digest = hashlib.sha256(speech_text.encode("utf-8")).hexdigest()
         cache_key = f"{digest}|{q.speaker or ''}|{q.title or ''}|{q.date or ''}|{q.verify_claims}"
 
         async def _compute() -> dict[str, Any]:
             gemini_err: str | None = None
             groq_prompt = (
-                f"Read the ENTIRE speech or essay text below by {q.speaker or 'the speaker'} "
-                f"(title: {q.title or 'Speech'}, date: {q.date or 'Unknown'}) from beginning to end.\n"
-                "Method: Internally find where the speaker mentions key issue/current-event terms and examine "
-                "their exact responses immediately following those mentions to estimate their actual views.\n"
-                "1. Write `overview` as a cohesive 4-6 sentence prose paragraph directly stating their "
-                "actual views, policy positions, reasoning, and conclusions from the full text. "
-                "DO NOT just repeat the title or write generic meta-commentary.\n"
-                "2. Write `current_event_views` as synthesized third-person estimated views per topic "
-                "(e.g., 'Healthcare: Supports ... and argues ...'), NEVER raw verbatim quotes or titles.\n"
-                "3. Extract `claims_and_quotes` (main claims & short verbatim quotes).\n\n"
-                f"--- FULL SPEECH / ESSAY TEXT ---\n{speech_text[:40000]}"
+                f"Analyze the speech or essay below by {q.speaker or 'the speaker'} "
+                f"(title: {q.title or 'Speech'}, date: {q.date or 'Unknown'}, url: {q.speech_url or ''}).\n"
+                "1. Populate `issue_sections` as lettered thematic sections (A., B., C....) covering every major "
+                "current-event or policy topic addressed in the speech. For each section include:\n"
+                "   - `heading`: lettered topic title (e.g. 'A. Economy, inflation, and affordability')\n"
+                "   - `thesis`: 1-2 sentence lead summary of what the speaker argues on that issue\n"
+                "   - `main_arguments`: 3-5 clear bullet points synthesizing their positions and reasoning\n"
+                "   - `dated_examples`: specific dated context citing this speech/venue\n"
+                "2. Populate `overall_positions` as concise labeled takeaways (e.g. 'Economic policy: ...').\n"
+                "3. Populate `attribution_note` distinguishing the speaker's stated political/economic arguments "
+                "from independently established causal facts.\n"
+                "4. Write `overview` as a cohesive 4-6 sentence executive paragraph and populate `claims_and_quotes`.\n\n"
+                f"--- CLEANED SPEECH / ESSAY TEXT ---\n{speech_text[:14500]}"
             )
 
-            # Default to Groq first for fast summarization when GROQ_API_KEY is configured (unless claim verification needs Gemini Search).
+            tried_groq = False
             if get_secret("GROQ_API_KEY") and not q.verify_claims:
+                tried_groq = True
                 groq_res = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
                 if groq_res is not None:
                     return {
@@ -937,7 +1173,7 @@ class CivicService:
                 except Exception as exc:
                     gemini_err = _describe_exception(exc)
 
-            if get_secret("GROQ_API_KEY"):
+            if get_secret("GROQ_API_KEY") and not tried_groq:
                 groq_res = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
                 if groq_res is not None:
                     if gemini_err:
@@ -952,9 +1188,10 @@ class CivicService:
                     }
 
             hf_para = await self._hf_summarize_text(speech_text)
+            reasons = [r for r in (self._last_groq_error, gemini_err) if r]
             note = (
                 f"Summarized from transcript via {'Hugging Face BART' if hf_para else 'extractive transcript analyzer'} "
-                f"because primary AI was unavailable ({gemini_err or 'AI not configured'})."
+                f"because primary AI was unavailable ({'; '.join(reasons) or 'AI not configured'})."
             )
             ext = self._extractive_speech_summary(
                 q, speech_text, provider_note=note, hf_paragraph=hf_para
@@ -968,7 +1205,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech:v5",
+            "speech:v6",
             cache_key,
             self.default_ttl,
             _compute,
@@ -1213,7 +1450,14 @@ class CivicService:
         }
 
     def _active_speech_api_names(self) -> list[str]:
-        names = ["Internet Archive", "Wikisource", "Google News RSS", "Federal Register"]
+        names = [
+            "Official .gov Press",
+            "Bing News RSS",
+            "Internet Archive",
+            "Wikisource",
+            "Google News RSS",
+            "Federal Register",
+        ]
         if get_secret("DIGITAL_DEMOCRACY_API_KEY"):
             names.insert(0, "Digital Democracy")
         if get_secret("GOVINFO_API_KEY"):
@@ -1237,7 +1481,7 @@ class CivicService:
                     state=q.state,
                     office=q.office,
                     topic=q.topic,
-                    limit=10,
+                    limit=12,
                 )
             )
             speeches = [SpeechCandidateItem(**s) for s in discovered.get("speeches", [])]
@@ -1254,11 +1498,11 @@ class CivicService:
             u = (item.url or "").casefold()
             if not u or "news.google.com/rss/articles/" in u:
                 return 4
-            if "govinfo.gov/" in u or "wikisource.org/" in u:
+            if ".senate.gov/" in u or ".house.gov/" in u or "govinfo.gov/" in u or "wikisource.org/" in u:
                 return 1
-            if "archive.org/details/" in u or ".gov/" in u:
+            if ".gov/" in u or "archive.org/details/" in u:
                 return 2
-            return 3
+            return 2
 
         async def _fetch_one(item: SpeechCandidateItem) -> dict[str, str] | None:
             ft = getattr(item, "full_text", None)
@@ -1267,43 +1511,66 @@ class CivicService:
                     "title": item.title,
                     "date": item.date,
                     "url": item.url,
-                    "full_text": ft[:18000],
+                    "full_text": clean_transcript_text(ft)[:3600],
                 }
             url = (item.url or "").strip()
             if not url or "news.google.com/rss/articles/" in url.casefold():
                 return None
             try:
-                txt = await asyncio.wait_for(fetch_speech_text(http, url), timeout=8.0)
-                return {"title": item.title, "date": item.date, "url": url, "full_text": txt[:18000]}
+                txt = await asyncio.wait_for(fetch_speech_text(http, url), timeout=7.0)
+                cleaned = clean_transcript_text(txt)
+                if len(cleaned) < 80:
+                    return None
+                return {"title": item.title, "date": item.date, "url": url, "full_text": cleaned[:3600]}
             except Exception:
                 return None
 
         async def _compute() -> dict[str, Any]:
             prioritized = sorted(speeches, key=_fulltext_priority)
-            fetched = await asyncio.gather(*(_fetch_one(s) for s in prioritized[:4]))
+            fetched = await asyncio.gather(*(_fetch_one(s) for s in prioritized[:6]))
             transcripts = [f for f in fetched if f is not None]
             gemini_err: str | None = None
             ordered = sort_speeches_newest_first(speeches)
             speech_meta = [
-                {k: v for k, v in s.model_dump().items() if k != "full_text"}
-                for s in ordered
+                {
+                    "title": s.title,
+                    "date": s.date,
+                    "venue": s.venue_or_event,
+                    "url": s.url,
+                    "snippet": clean_transcript_text(s.summary_snippet or "")[:300],
+                }
+                for s in ordered[:12]
             ]
+            topic_line = f"Focus especially on: {q.topic}.\n" if q.topic else ""
             groq_prompt = (
-                f"Read the ENTIRE text of every speech and essay provided below for {q.speaker} from beginning to end.\n"
-                "Method: Internally locate where they mention key issue/current-event terms and examine their "
-                "responses immediately following those mentions to estimate their actual views on each topic.\n"
-                "1. Write `overview` as a substantive, detailed 1-2 paragraph prose summary directly explaining "
-                f"{q.speaker}'s actual views, policy stances, reasoning, and arguments on current events from the text. "
-                "NEVER simply list speech titles, dates, or say 'Found N speeches'.\n"
-                "2. Write `current_event_views` as synthesized third-person estimated views per current-event topic "
-                "(e.g., 'Economy (2026-12): Argues ... and proposes ...') — NEVER raw verbatim quotes or bare titles.\n"
-                "3. Populate `claims_and_quotes` with main claims and short verbatim quotes from the text.\n"
-                f"Speech records: {json.dumps(speech_meta, ensure_ascii=False)}\n"
-                f"Full speech/essay texts: {json.dumps(transcripts, ensure_ascii=False)[:40000]}"
+                f"Synthesize {q.speaker}'s views on current events and policy priorities across ALL retrieved "
+                "speeches, official floor statements, interviews, and releases below.\n"
+                f"{topic_line}"
+                "Required structure:\n"
+                "1. `issue_sections`: Organize their views on current events into 4 to 7 thorough, lettered thematic "
+                "sections (e.g., 'A. Economy, inflation, and affordability', 'B. Government spending and national debt', "
+                "'C. Immigration, elections, and election security', 'D. Foreign policy: ...', 'E. Healthcare and government programs', "
+                "'F. Government accountability and congressional reform', plus any state-specific or recurring legislative priority 'G. ...' "
+                "supported by the records). For EACH section provide:\n"
+                "   - `heading`: Lettered category title ('A. ...')\n"
+                "   - `subtitle`: Optional short theme note (e.g., 'Major recurring theme' or null)\n"
+                "   - `thesis`: 1-2 sentence lead statement explaining what the politician argues on that topic\n"
+                "   - `main_arguments`: 3-5 clear, substantive bullets explaining their arguments, legislation supported, and reasoning "
+                "(synthesized from their responses on that topic — NEVER raw transcript noise or bare headlines)\n"
+                "   - `dated_examples`: 1-2 specific dated speech, floor remark, interview, or statement citations naming the date, venue/outlet, and what they proposed or argued\n"
+                "   - `source_urls`: Matching URLs from the speech records below\n"
+                "2. `overall_positions`: 4-6 concise labeled takeaways summarizing consistent political priorities across speeches "
+                "(e.g., 'Economic policy: Reduce government spending, lower regulations, and encourage private-sector job creation.').\n"
+                "3. `attribution_note`: A neutral 2-sentence distinction clarifying that these are the politician's stated positions "
+                "and political/economic arguments (giving a specific example from their claims), not independently established explanations of every cause.\n"
+                "4. `overview`: A concise 1-paragraph executive summary of their overall platform, plus `claims_and_quotes` and `sources`.\n\n"
+                f"Speech & release records ({len(speech_meta)}):\n{json.dumps(speech_meta, ensure_ascii=False)[:4200]}\n\n"
+                f"Cleaned speech/release texts ({len(transcripts)}):\n{json.dumps(transcripts, ensure_ascii=False)[:11500]}"
             )
 
-            # Default to Groq first for fast summarization when GROQ_API_KEY is configured (unless claim verification needs Gemini Search).
+            tried_groq = False
             if get_secret("GROQ_API_KEY") and not q.verify_claims:
+                tried_groq = True
                 groq_res = await self._groq_summarize_schema(groq_prompt, BroadSpeechSummary)
                 if groq_res is not None:
                     groq_res.speeches_covered = sort_speeches_newest_first(
@@ -1339,7 +1606,7 @@ class CivicService:
                 except Exception as exc:
                     gemini_err = _describe_exception(exc)
 
-            if get_secret("GROQ_API_KEY"):
+            if get_secret("GROQ_API_KEY") and not tried_groq:
                 groq_res = await self._groq_summarize_schema(groq_prompt, BroadSpeechSummary)
                 if groq_res is not None:
                     groq_res.speeches_covered = sort_speeches_newest_first(
@@ -1357,14 +1624,14 @@ class CivicService:
                         "provider": "groq",
                     }
 
-            # Backup: Hugging Face BART if HF_TOKEN is set and transcripts exist, else local extractive paragraph
             combined_for_hf = "\n".join(
                 t.get("full_text") or t.get("excerpt") or "" for t in transcripts
             )
             hf_para = await self._hf_summarize_text(combined_for_hf) if combined_for_hf else None
+            reasons = [r for r in (self._last_groq_error, gemini_err) if r]
             note = (
                 f"Generated via {'Hugging Face BART' if hf_para else 'extractive transcript summarizer'} "
-                f"because primary AI was unavailable ({gemini_err or 'AI not configured'})."
+                f"because primary AI was unavailable ({'; '.join(reasons) or 'AI not configured'})."
             )
             ext = self._extractive_broad_summary(
                 q, speeches, transcripts, provider_note=note, hf_paragraph=hf_para
@@ -1379,7 +1646,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech_broad:v6",
+            "speech_broad:v7",
             cache_key,
             self.default_ttl,
             _compute,
@@ -1441,7 +1708,7 @@ class CivicService:
                         "For each topic, examine each politician's responses immediately after mentioning key terms "
                         "related to that topic in their reports and speeches to estimate their actual view "
                         "(write synthesized third-person viewpoint explanations, not raw quotes).\n"
-                        f"Candidate bundles: {json.dumps(bundles, ensure_ascii=False)[:36000]}"
+                        f"Candidate bundles: {json.dumps(bundles, ensure_ascii=False)[:15500]}"
                     )
                     groq_synth = await self._groq_summarize_schema(groq_cmp_prompt, ComparisonSynthesis)
                     if groq_synth is not None:
@@ -1455,7 +1722,7 @@ class CivicService:
 
             try:
                 comparison, _ = await self.cache.get_or_compute(
-                    "compare:v3", comp_key, self.default_ttl, _compute_comparison
+                    "compare:v4", comp_key, self.default_ttl, _compute_comparison
                 )
             except Exception:
                 comparison = None
