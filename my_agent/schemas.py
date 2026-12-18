@@ -85,7 +85,7 @@ class SpeechSearchRequest(BaseModel):
     state: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
     office: str | None = Field(default=None, min_length=2, max_length=100)
     topic: str | None = Field(default=None, min_length=2, max_length=200)
-    limit: int = Field(default=10, ge=1, le=20)
+    limit: int = Field(default=12, ge=1, le=25)
 
     @model_validator(mode="before")
     @classmethod
@@ -285,11 +285,45 @@ class SpeechClaim(BaseModel):
     source_url: str | None = None
 
 
+class IssueViewSection(BaseModel):
+    heading: str = Field(
+        description="Lettered topic heading, e.g. 'A. Economy, inflation, and affordability'."
+    )
+    subtitle: str | None = Field(
+        default=None,
+        description="Optional short sub-heading such as 'Major recurring theme' or 'International affairs'.",
+    )
+    thesis: str = Field(
+        description="1-2 sentence core explanation of what the politician argues on this issue."
+    )
+    main_arguments: list[str] = Field(
+        default_factory=list,
+        description="Bullet points summarizing their main arguments, policy positions, or sub-topic stances.",
+    )
+    dated_examples: list[str] = Field(
+        default_factory=list,
+        description="Specific dated speech, floor remark, interview, or statement examples with venue/source attribution.",
+    )
+    source_urls: list[str] = Field(default_factory=list)
+
+
 class SpeechSummary(BaseModel):
     speaker: str | None = None
     title: str | None = None
     date: str | None = None
     overview: str
+    issue_sections: list[IssueViewSection] = Field(
+        default_factory=list,
+        description="Detailed lettered (A., B., C....) breakdown of the speaker's views on current events and policy topics.",
+    )
+    overall_positions: list[str] = Field(
+        default_factory=list,
+        description="Concise summary items of consistent political priorities (e.g. 'Economic policy: Reduce government spending...').",
+    )
+    attribution_note: str | None = Field(
+        default=None,
+        description="Neutrality distinction clarifying that these are stated political/economic arguments rather than independently established causal facts.",
+    )
     keyword_patterns: list[str] = Field(
         default_factory=list,
         description="Patterns in recurring keywords, phrases, and framing the speaker uses for specific issues.",
@@ -311,6 +345,10 @@ class SpeechCandidateItem(BaseModel):
     venue_or_event: str | None = None
     url: str = ""
     summary_snippet: str | None = None
+    full_text: str | None = Field(
+        default=None,
+        description="Optional full transcript text when provided directly by an API (e.g. Digital Democracy).",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -349,6 +387,18 @@ class BroadSpeechSummary(BaseModel):
     speaker: str
     overview: str
     speeches_covered: list[SpeechCandidateItem] = Field(default_factory=list)
+    issue_sections: list[IssueViewSection] = Field(
+        default_factory=list,
+        description="Detailed lettered (A., B., C....) breakdown of the politician's views on current events and policy areas across speeches.",
+    )
+    overall_positions: list[str] = Field(
+        default_factory=list,
+        description="Concise summary items of consistent political priorities across speeches (e.g. 'Economic policy: Reduce government spending...').",
+    )
+    attribution_note: str | None = Field(
+        default=None,
+        description="Neutrality distinction clarifying that these are stated political/economic arguments rather than independently established causal facts.",
+    )
     keyword_patterns: list[str] = Field(
         default_factory=list,
         description="Patterns in recurring keywords, phrases, and framing the politician uses across speeches for specific issues.",
