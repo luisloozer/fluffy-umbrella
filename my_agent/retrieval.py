@@ -1004,8 +1004,97 @@ async def _validate_public_url(url: str) -> None:
             raise ValueError("Target URL resolves to a non-public IP address.")
 
 
+_SRT_TIMECODE_RE = re.compile(
+    r"(?:^\d+\s*$|^\d{2}:\d{2}:\d{2}[.,]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[.,]\d{3}.*$|^WEBVTT.*$)",
+    re.MULTILINE,
+)
+
+
+async def _fetch_wikisource_full_text(client: httpx.AsyncClient, url: str) -> str | None:
+    parsed = urlparse(url)
+    if (parsed.hostname or "").casefold() != "en.wikisource.org" or "/wiki/" not in parsed.path:
+        return None
+    slug = parsed.path.split("/wiki/", 1)[1].strip("/")
+    if not slug:
+        return None
+    try:
+        resp = await client.get(
+            "https://en.wikisource.org/w/api.php",
+            params={"action": "parse", "page": slug, "prop": "text", "format": "json"},
+            headers={"User-Agent": "CivicBrief/2.4 (non-partisan-civic-research)"},
+            timeout=8.0,
+        )
+        resp.raise_for_status()
+        html_body = ((resp.json().get("parse") or {}).get("text") or {}).get("*") or ""
+        if not html_body:
+            return None
+        parser = _ReadableHTMLParser()
+        parser.feed(html_body)
+        extracted = parser.get_text()
+        return extracted[:MAX_SPEECH_TEXT_CHARS] if len(extracted) >= 80 else None
+    except Exception:
+        return None
+
+
+async def _fetch_internet_archive_full_text(client: httpx.AsyncClient, url: str) -> str | None:
+    parsed = urlparse(url)
+    if (parsed.hostname or "").casefold() not in {"archive.org", "www.archive.org"} or "/details/" not in parsed.path:
+        return None
+    ident = parsed.path.split("/details/", 1)[1].split("/", 1)[0].strip()
+    if not ident:
+        return None
+    try:
+        meta_resp = await client.get(
+            f"https://archive.org/metadata/{ident}/files",
+            headers={"User-Agent": "CivicBrief/2.4 (non-partisan-civic-research)"},
+            timeout=6.0,
+        )
+        meta_resp.raise_for_status()
+        files = meta_resp.json().get("result") or []
+    except Exception:
+        return None
+
+    # Prefer plain-text OCR/transcripts, then subtitle transcripts.
+    chosen_name: str | None = None
+    for priority_suffixes in (("_djvu.txt", ".txt"), (".srt", ".vtt")):
+        for f in files:
+            name = str(f.get("name") or "")
+            low = name.casefold()
+            if low.endswith(priority_suffixes) and "meta" not in low:
+                chosen_name = name
+                break
+        if chosen_name:
+            break
+    if not chosen_name:
+        return None
+
+    try:
+        dl_url = f"https://archive.org/download/{ident}/{chosen_name}"
+        txt_resp = await client.get(
+            dl_url,
+            follow_redirects=True,
+            headers={"User-Agent": "CivicBrief/2.4 (non-partisan-civic-research)"},
+            timeout=10.0,
+        )
+        txt_resp.raise_for_status()
+        raw = txt_resp.text[: MAX_SPEECH_TEXT_CHARS * 2]
+        if chosen_name.casefold().endswith((".srt", ".vtt")):
+            raw = _SRT_TIMECODE_RE.sub(" ", raw)
+        cleaned = re.sub(r"\s+", " ", raw).strip()
+        return cleaned[:MAX_SPEECH_TEXT_CHARS] if len(cleaned) >= 80 else None
+    except Exception:
+        return None
+
+
 async def fetch_speech_text(client: httpx.AsyncClient, url: str) -> str:
     """Fetch a public speech webpage or plain-text transcript with SSRF and size protections."""
+    ws_text = await _fetch_wikisource_full_text(client, url)
+    if ws_text:
+        return ws_text
+    ia_text = await _fetch_internet_archive_full_text(client, url)
+    if ia_text:
+        return ia_text
+
     current_url = url
     for _ in range(4):
         await _validate_public_url(current_url)
@@ -1390,6 +1479,87 @@ async def _fetch_google_news_speeches(
     return (direct + other)[:limit], None
 
 
+_DD_SUPPORTED_STATES = {"ca", "hi"}
+
+
+async def _fetch_digital_democracy_speeches(
+    client: httpx.AsyncClient,
+    speaker: str,
+    state: str | None,
+    topic: str | None,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Fetch transcribed state legislative hearing utterances from CalMatters Digital Democracy API."""
+    api_key = get_secret("DIGITAL_DEMOCRACY_API_KEY")
+    if not api_key:
+        return [], None
+    jurisdiction = (state or "ca").strip().lower()
+    if jurisdiction not in _DD_SUPPORTED_STATES:
+        return [], None
+    version = get_secret("DIGITAL_DEMOCRACY_VERSION", "legacy")
+    try:
+        resp = await client.get(
+            f"https://api.digitaldemocracy.org/{version}/{jurisdiction}/elasticsearch/utterances",
+            headers={"x-api-key": api_key, "Accept": "application/json"},
+            params={"per_page": 100, "page": 1},
+            timeout=6.0,
+        )
+        resp.raise_for_status()
+        rows = resp.json().get("data") or []
+    except (httpx.HTTPError, ValueError) as exc:
+        return [], f"Digital Democracy API unavailable ({type(exc).__name__})"
+
+    # Group matching speaker utterances by hearing so each speech has full combined text.
+    by_hearing: dict[str, dict[str, Any]] = {}
+    topic_cf = topic.casefold().strip() if topic else ""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        person_name = (
+            row.get("speaker")
+            or row.get("person_name")
+            or f"{row.get('first', '')} {row.get('last', '')}".strip()
+        )
+        if not person_name or not _name_matches(speaker, str(person_name)):
+            continue
+        text = (row.get("text") or row.get("utterance") or "").strip()
+        if not text:
+            continue
+        if topic_cf and topic_cf not in text.casefold():
+            continue
+        hid = str(row.get("hid") or row.get("hearing_id") or row.get("date") or "hearing")
+        entry = by_hearing.setdefault(
+            hid,
+            {
+                "title": (row.get("committee") or row.get("hearing_title") or f"Legislative Hearing ({hid})").strip(),
+                "date": _normalize_date_str(row.get("date") or row.get("hearing_date")),
+                "url": f"https://calmatters.digitaldemocracy.org/hearings/{hid}" if hid.isdigit() else "https://api.digitaldemocracy.org/docs",
+                "chunks": [],
+            },
+        )
+        entry["chunks"].append(text)
+
+    items: list[dict[str, Any]] = []
+    for entry in by_hearing.values():
+        full_text = " ".join(entry["chunks"]).strip()
+        if len(full_text) < 40:
+            continue
+        items.append(
+            {
+                "title": entry["title"],
+                "date": entry["date"],
+                "venue_or_event": f"Digital Democracy ({jurisdiction.upper()} Legislative Hearing)",
+                "url": entry["url"],
+                "summary_snippet": full_text[:220],
+                "full_text": full_text[:MAX_SPEECH_TEXT_CHARS],
+                "source": "Digital Democracy",
+            }
+        )
+        if len(items) >= limit:
+            break
+    return items, None
+
+
 async def fetch_official_speeches(
     client: httpx.AsyncClient,
     cache: CacheStore,
@@ -1400,24 +1570,27 @@ async def fetch_official_speeches(
     topic: str | None = None,
     limit: int = 10,
 ) -> dict[str, Any]:
-    """Fast concurrent speech discovery across GovInfo CREC/CPD, Google News RSS, Internet Archive, Wikisource, and Federal Register."""
+    """Fast concurrent speech discovery prioritizing full-text sources (GovInfo, Digital Democracy, Wikisource, Internet Archive, Federal Register) plus Google News RSS."""
     clean_speaker = _clean_speaker_for_search(speaker)
     if not clean_speaker:
         return {"speeches": [], "sources_used": [], "errors": []}
 
     office_cf = (office or "").casefold()
     check_fr = (not office_cf) or ("president" in office_cf)
-    cache_key = f"{clean_speaker.casefold()}|{(topic or '').casefold().strip()}|{limit}|{int(check_fr)}"
+    st_key = (state or "").strip().upper()
+    cache_key = f"{clean_speaker.casefold()}|{st_key}|{(topic or '').casefold().strip()}|{limit}|{int(check_fr)}"
 
     async def _load() -> dict[str, Any]:
         tasks = [
             _fetch_govinfo_speeches(client, clean_speaker, topic, limit),
-            _fetch_google_news_speeches(client, clean_speaker, topic, limit),
+            _fetch_digital_democracy_speeches(client, clean_speaker, state, topic, limit),
+            _fetch_wikisource_speeches(client, clean_speaker, topic, min(limit, 5)),
             _fetch_internet_archive_speeches(client, clean_speaker, topic, min(limit, 6)),
-            _fetch_wikisource_speeches(client, clean_speaker, topic, min(limit, 4)),
         ]
         if check_fr:
             tasks.append(_fetch_federal_register_speeches(client, clean_speaker, topic, min(limit, 4)))
+        # Headline/press fallback comes after full-text sources so full-text transcripts are prioritized.
+        tasks.append(_fetch_google_news_speeches(client, clean_speaker, topic, limit))
 
         results = await asyncio.gather(*tasks)
         speeches: list[dict[str, Any]] = []
@@ -1450,7 +1623,7 @@ async def fetch_official_speeches(
         }
 
     result, _ = await cache.get_or_compute(
-        "speech_api:v4",
+        "speech_api:v5",
         cache_key,
         RECORDS_TTL_SECONDS,
         _load,
