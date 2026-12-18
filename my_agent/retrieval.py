@@ -1044,13 +1044,17 @@ async def fetch_speech_text(client: httpx.AsyncClient, url: str) -> str:
 # --- Multi-source official & public speech discovery APIs ---
 
 _ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}(?:-\d{2}(?:-\d{2})?)?)")
+_MIDDLE_INITIAL_RE = re.compile(r"\b[A-Za-z]\.\s*")
+_NAME_SUFFIX_RE = re.compile(r"\b(?:Jr|Sr|II|III|IV)\.?$", re.IGNORECASE)
 
 
 def _clean_speaker_for_search(speaker: str) -> str:
-    """Normalize ALL-CAPS or Last, First names into a clean 'First Last' search string."""
+    """Normalize ALL-CAPS, Last-First, and middle initials into 'First Last' for search."""
     cleaned = _flip_last_first(speaker).strip()
     if cleaned.isupper():
         cleaned = cleaned.title()
+    cleaned = _MIDDLE_INITIAL_RE.sub("", cleaned)
+    cleaned = _NAME_SUFFIX_RE.sub("", cleaned).strip(" ,")
     return " ".join(cleaned.split())
 
 
@@ -1139,8 +1143,8 @@ async def _fetch_internet_archive_speeches(
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Search Internet Archive for public political speeches, C-SPAN clips, and transcripts (no key needed)."""
     q_parts = [
-        f'(creator:("{speaker}") OR title:("{speaker}") OR subject:("{speaker}"))',
-        "(collection:cspan OR (mediatype:texts AND (speech OR remarks OR address OR essay OR transcript)) OR title:(speech OR remarks OR address OR essay OR keynote))",
+        f'(creator:("{speaker}") OR title:("{speaker}") OR subject:("{speaker}") OR (("{speaker}") AND collection:cspan))',
+        "(collection:cspan OR (mediatype:texts AND (speech OR remarks OR address OR essay OR transcript)) OR title:(speech OR remarks OR address OR essay OR keynote OR floor OR hearing))",
         "mediatype:(texts OR audio OR movies)",
     ]
     if topic:
@@ -1321,7 +1325,7 @@ async def _fetch_congress_crec_speeches(
         try:
             issues_resp = await client.get(
                 "https://api.congress.gov/v3/daily-congressional-record",
-                params={"format": "json", "limit": 2},
+                params={"format": "json", "limit": 10},
                 headers={"X-Api-Key": congress_key},
             )
             issues_resp.raise_for_status()
@@ -1329,12 +1333,11 @@ async def _fetch_congress_crec_speeches(
         except (httpx.HTTPError, ValueError):
             return []
 
-        articles: list[dict[str, Any]] = []
-        for iss in issues[:2]:
+        async def _fetch_issue_articles(iss: dict[str, Any]) -> list[dict[str, Any]]:
             vol = iss.get("volumeNumber")
             num = iss.get("issueNumber")
             if not vol or not num:
-                continue
+                return []
             try:
                 art_resp = await client.get(
                     f"https://api.congress.gov/v3/daily-congressional-record/{vol}/{num}/articles",
@@ -1348,16 +1351,16 @@ async def _fetch_congress_crec_speeches(
                     or payload.get("dailyCongressionalRecordArticles")
                     or []
                 )
-                for row in batch:
-                    if isinstance(row, dict):
-                        articles.append(row)
+                return [row for row in batch if isinstance(row, dict)]
             except (httpx.HTTPError, ValueError):
-                continue
-        return articles
+                return []
+
+        batches = await asyncio.gather(*(_fetch_issue_articles(iss) for iss in issues[:10]))
+        return [row for batch in batches for row in batch]
 
     recent_articles, _ = await cache.get_or_compute(
         "records:congress_crec_recent",
-        "latest2",
+        "latest10",
         RECORDS_TTL_SECONDS,
         _load_recent_articles,
         should_cache=bool,
@@ -1442,7 +1445,7 @@ async def fetch_official_speeches(
         }
 
     result, _ = await cache.get_or_compute(
-        "speech_api:v2",
+        "speech_api:v3",
         cache_key,
         RECORDS_TTL_SECONDS,
         _load,
