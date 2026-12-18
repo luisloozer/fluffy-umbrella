@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import re
 import tempfile
 import threading
+from collections import Counter
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any, TypeVar
@@ -31,6 +34,7 @@ if __package__:
     from .schemas import (
         AttributedSource,
         BallotQuery,
+        BroadSpeechSummary,
         BroadSpeechSummaryRequest,
         CandidateQuery,
         CivicAssistantRequest,
@@ -40,8 +44,10 @@ if __package__:
         FederalRegisterQuery,
         GovInfoQuery,
         SpeechCandidateItem,
+        SpeechClaim,
         SpeechListResult,
         SpeechSearchRequest,
+        SpeechSummary,
         SpeechSummarizeRequest,
         StateBillsQuery,
         TranslationRequest,
@@ -68,6 +74,7 @@ else:
     from schemas import (
         AttributedSource,
         BallotQuery,
+        BroadSpeechSummary,
         BroadSpeechSummaryRequest,
         CandidateQuery,
         CivicAssistantRequest,
@@ -77,8 +84,10 @@ else:
         FederalRegisterQuery,
         GovInfoQuery,
         SpeechCandidateItem,
+        SpeechClaim,
         SpeechListResult,
         SpeechSearchRequest,
+        SpeechSummary,
         SpeechSummarizeRequest,
         StateBillsQuery,
         TranslationRequest,
@@ -114,6 +123,79 @@ def _describe_exception(exc: Exception) -> str:
         return f"Gemini service temporarily unavailable (HTTP {code})"
     msg = " ".join(str(exc).split())
     return f"{type(exc).__name__}: {msg[:160]}" if msg else type(exc).__name__
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_WORD_RE = re.compile(r"[a-z]{3,}")
+_BOILERPLATE_RE = re.compile(
+    r"(cookie|privacy policy|skip to|javascript|subscribe|sign up|all rights reserved|menu|navigation|copyright)",
+    re.IGNORECASE,
+)
+_VIEWPOINT_KEYWORDS = {
+    "economy", "jobs", "inflation", "tax", "taxes", "healthcare", "medicare", "medicaid",
+    "climate", "energy", "education", "housing", "immigration", "border", "security",
+    "rights", "voting", "democracy", "budget", "workers", "families", "act", "bill",
+    "support", "oppose", "protect", "invest", "must", "should", "need", "believe",
+    "argue", "propose", "ensure", "congress", "senate", "house", "legislation",
+}
+_STOPWORDS = {
+    "the", "and", "that", "this", "with", "for", "are", "was", "were", "have", "has",
+    "had", "not", "but", "from", "they", "their", "you", "your", "our", "all", "can",
+    "will", "would", "there", "what", "when", "who", "which", "about", "more", "than",
+    "into", "also", "been", "being", "them", "these", "those", "very", "just", "over",
+}
+
+
+def _extract_viewpoint_sentences(text: str, max_sentences: int = 6) -> list[str]:
+    """Score and return high-signal policy/viewpoint sentences in original order."""
+    clean = " ".join(text.split())
+    if not clean:
+        return []
+    raw_sentences = _SENTENCE_SPLIT_RE.split(clean)
+    candidates: list[tuple[int, str]] = []
+    words_all = [w for w in _WORD_RE.findall(clean.casefold()) if w not in _STOPWORDS]
+    freq = Counter(words_all)
+
+    for idx, sent in enumerate(raw_sentences[:180]):
+        s = sent.strip()
+        if len(s) < 45 or len(s) > 420:
+            continue
+        if _BOILERPLATE_RE.search(s) or "http://" in s or "https://" in s:
+            continue
+        candidates.append((idx, s))
+
+    if not candidates:
+        return []
+
+    scored: list[tuple[float, int, str]] = []
+    for idx, s in candidates:
+        tokens = [w for w in _WORD_RE.findall(s.casefold()) if w not in _STOPWORDS]
+        if not tokens:
+            continue
+        tf_score = sum(freq[w] for w in set(tokens)) / (len(tokens) ** 0.5)
+        vp_hits = sum(1 for w in set(tokens) if w in _VIEWPOINT_KEYWORDS)
+        has_num = 1.5 if any(ch.isdigit() for ch in s) else 0.0
+        score = tf_score + (vp_hits * 3.0) + has_num
+        scored.append((score, idx, s))
+
+    top = sorted(scored, key=lambda x: x[0], reverse=True)[:max_sentences]
+    top.sort(key=lambda x: x[1])
+    return [s for _, _, s in top]
+
+
+def _compose_views_paragraph(speaker: str | None, sentences: list[str], fallback_titles: list[str]) -> str:
+    """Compose a natural prose paragraph summarizing the speaker's views."""
+    who = speaker or "The speaker"
+    if sentences:
+        body = " ".join(sentences[:5])
+        return f"Across the retrieved remarks and writings, {who} outlines the following positions and arguments: {body}"
+    if fallback_titles:
+        joined = "; ".join(fallback_titles[:4])
+        return (
+            f"Retrieved public records for {who} include remarks and writings addressing {joined}. "
+            "Full transcript text could not be scraped directly from those source pages to extract verbatim policy paragraphs."
+        )
+    return f"No full-text speech or essay passages were available to summarize {who}'s views."
 
 
 class ServiceError(Exception):
@@ -224,6 +306,8 @@ class CivicService:
             "status": "ok",
             "model": model_name,
             "gemini_configured": self.engine is not None,
+            "groq_configured": bool(get_secret("GROQ_API_KEY")),
+            "hf_configured": bool(get_secret("HF_TOKEN")),
             "civic_api_configured": bool(get_secret("CIVIC_API_KEY")),
             "fec_configured": bool(get_secret("FEC_API_KEY")),
             "congress_configured": bool(get_secret("CONGRESS_API_KEY")),
@@ -291,9 +375,194 @@ class CivicService:
         data, cached = await self.cache.get_or_compute("views:v1", key, self.default_ttl, _compute)
         return {**data, "cached": cached}
 
+    async def _groq_summarize_schema(
+        self, prompt: str, schema: type[Any]
+    ) -> Any | None:
+        """Backup LLM summarization via Groq free-tier API when GROQ_API_KEY is set."""
+        api_key = get_secret("GROQ_API_KEY")
+        if not api_key or self.http is None:
+            return None
+        model = get_secret("GROQ_MODEL", "llama-3.3-70b-versatile")
+        schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
+        try:
+            resp = await self.http.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "temperature": 0.1,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a strictly neutral, non-partisan civic analyst. "
+                                "Return valid JSON matching this schema exactly:\n"
+                                f"{schema_json}"
+                            ),
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
+                },
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+            return schema.model_validate_json(content)
+        except Exception:
+            return None
+
+    async def _hf_summarize_text(self, text: str) -> str | None:
+        """Backup abstractive paragraph summarization via Hugging Face Inference (BART) when HF_TOKEN is set."""
+        token = get_secret("HF_TOKEN")
+        if not token or self.http is None:
+            return None
+        model = get_secret("HF_SUMMARIZER_MODEL", "facebook/bart-large-cnn")
+        snippet = " ".join(text.split())[:3500]
+        if len(snippet) < 80:
+            return None
+        try:
+            resp = await self.http.post(
+                f"https://router.huggingface.co/hf-inference/models/{model}",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "inputs": snippet,
+                    "parameters": {"max_length": 220, "min_length": 60, "do_sample": False},
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                out = (data[0].get("summary_text") or "").strip()
+                return out or None
+        except Exception:
+            return None
+        return None
+
+    def _extractive_speech_summary(
+        self,
+        q: SpeechSummarizeRequest,
+        speech_text: str,
+        *,
+        provider_note: str,
+        hf_paragraph: str | None = None,
+    ) -> SpeechSummary:
+        sentences = _extract_viewpoint_sentences(speech_text, max_sentences=6)
+        overview = hf_paragraph or _compose_views_paragraph(
+            q.speaker, sentences, [q.title] if q.title else []
+        )
+        claims = [
+            SpeechClaim(
+                claim=s,
+                kind="policy_proposal"
+                if any(w in s.casefold() for w in ("must", "should", "will", "propose", "plan", "act", "bill"))
+                else "verifiable_fact_claim",
+                quote=s[:200],
+                source_url=q.speech_url,
+            )
+            for s in sentences[:5]
+        ]
+        sources = (
+            [
+                AttributedSource(
+                    title=q.title or "Speech Source",
+                    url=q.speech_url,
+                    date=q.date,
+                    source_type="speech_or_statement",
+                )
+            ]
+            if q.speech_url
+            else []
+        )
+        return SpeechSummary(
+            speaker=q.speaker,
+            title=q.title,
+            date=q.date,
+            overview=overview,
+            current_event_views=sentences[:4],
+            main_themes=[s[:140] for s in sentences[:4]],
+            policy_proposals=[c.claim for c in claims if c.kind == "policy_proposal"][:4],
+            claims_and_quotes=claims,
+            omissions_and_caveats=[provider_note],
+            sources=sources,
+        )
+
+    def _extractive_broad_summary(
+        self,
+        q: BroadSpeechSummaryRequest,
+        speeches: list[SpeechCandidateItem],
+        transcripts: list[dict[str, str]],
+        *,
+        provider_note: str,
+        hf_paragraph: str | None = None,
+    ) -> BroadSpeechSummary:
+        ordered = sort_speeches_newest_first(speeches)
+        combined_text = "\n".join(t.get("excerpt") or "" for t in transcripts if t.get("excerpt"))
+        if len(combined_text.strip()) < 100:
+            combined_text = ". ".join(
+                f"{s.title}. {s.summary_snippet or ''}" for s in ordered if s.title or s.summary_snippet
+            )
+        sentences = _extract_viewpoint_sentences(combined_text, max_sentences=6)
+        overview = hf_paragraph or _compose_views_paragraph(
+            q.speaker, sentences, [s.title for s in ordered if s.title]
+        )
+        url_by_excerpt = [(t.get("excerpt") or "", t.get("url")) for t in transcripts]
+
+        def _find_url(sent: str) -> str | None:
+            for ex, u in url_by_excerpt:
+                if sent[:40] in ex:
+                    return u
+            return ordered[0].url if ordered and ordered[0].url else None
+
+        claims = [
+            SpeechClaim(
+                claim=s,
+                kind="policy_proposal"
+                if any(w in s.casefold() for w in ("must", "should", "will", "propose", "plan", "act", "bill"))
+                else "verifiable_fact_claim",
+                quote=s[:200],
+                source_url=_find_url(s),
+            )
+            for s in sentences[:5]
+        ]
+        if not claims:
+            claims = [
+                SpeechClaim(
+                    claim=f"{s.date}: {s.title}" + (f" — {s.summary_snippet}" if s.summary_snippet else ""),
+                    kind="verifiable_fact_claim",
+                    source_url=s.url or None,
+                )
+                for s in ordered[:5]
+            ]
+        sources: list[AttributedSource] = []
+        seen_urls: set[str] = set()
+        for s in ordered:
+            if s.url and s.url not in seen_urls:
+                seen_urls.add(s.url)
+                sources.append(
+                    AttributedSource(
+                        title=s.title,
+                        url=s.url,
+                        date=s.date if s.date != "Unknown" else None,
+                        source_type="speech_or_statement",
+                    )
+                )
+        return BroadSpeechSummary(
+            speaker=q.speaker,
+            overview=overview,
+            speeches_covered=ordered,
+            current_event_views=sentences[:4] or [f"{s.date}: {s.title}" for s in ordered[:4]],
+            main_themes=[s.title for s in ordered[:6]],
+            policy_proposals=[c.claim for c in claims if c.kind == "policy_proposal"][:4],
+            evolution_or_consistency=[],
+            claims_and_quotes=claims,
+            omissions_and_caveats=[provider_note],
+            sources=sources,
+        )
+
     async def summarize_speech(self, q: SpeechSummarizeRequest) -> dict[str, Any]:
-        if self.engine is None:
-            raise ServiceError(503, "Gemini API credentials not configured.")
         http = self._require_http()
 
         speech_text = q.text
@@ -303,7 +572,7 @@ class CivicService:
                 speech_text = await fetch_speech_text(http, q.speech_url)
             except ValueError as exc:
                 scrape_error = ServiceError(400, str(exc))
-            except httpx.HTTPError as exc:
+            except httpx.HTTPError:
                 scrape_error = ServiceError(502, "Could not fetch speech URL.")
         elif not speech_text and not q.speech_url:
             scrape_error = ServiceError(400, "No speech URL provided.")
@@ -311,16 +580,31 @@ class CivicService:
         if scrape_error is not None:
             if not q.allow_search_fallback:
                 raise scrape_error
+            if self.engine is None and not get_secret("GROQ_API_KEY"):
+                raise ServiceError(503, "Gemini API credentials not configured.")
             cache_key = f"fallback|{q.speech_url or ''}|{q.speaker or ''}|{q.title or ''}|{q.date or ''}|{q.verify_claims}"
 
             async def _compute_fallback() -> dict[str, Any]:
-                assert self.engine is not None
-                try:
-                    summary = await self.engine.summarize_speech_by_search(q)
-                except Exception as exc:
+                summary: SpeechSummary | None = None
+                gemini_err: str | None = None
+                if self.engine is not None:
+                    try:
+                        summary = await self.engine.summarize_speech_by_search(q)
+                    except Exception as exc:
+                        gemini_err = _describe_exception(exc)
+                if summary is None:
+                    groq_prompt = (
+                        f"Summarize the public speech or essay by {q.speaker or 'the speaker'} "
+                        f"titled '{q.title or 'Speech'}' ({q.date or 'Unknown'}, URL: {q.speech_url or 'N/A'}). "
+                        "Write `overview` as a full 4-6 sentence paragraph stating their actual views and arguments, "
+                        "and extract `claims_and_quotes` and `current_event_views`."
+                    )
+                    summary = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
+                if summary is None:
                     raise ServiceError(
-                        502, f"Speech summarization failed ({_describe_exception(exc)})."
-                    ) from exc
+                        502,
+                        f"Speech summarization failed ({gemini_err or 'Gemini API not configured'}).",
+                    )
                 return {
                     "summary": summary.model_dump(),
                     "char_count": 0,
@@ -329,7 +613,7 @@ class CivicService:
                 }
 
             data, cached = await self.cache.get_or_compute(
-                "speech:v1", cache_key, self.default_ttl, _compute_fallback
+                "speech:v2", cache_key, self.default_ttl, _compute_fallback
             )
             return {**data, "cached": cached}
 
@@ -338,20 +622,61 @@ class CivicService:
         cache_key = f"{digest}|{q.speaker or ''}|{q.title or ''}|{q.date or ''}|{q.verify_claims}"
 
         async def _compute() -> dict[str, Any]:
-            assert self.engine is not None
-            try:
-                summary = await self.engine.summarize_speech(q, speech_text)
-            except Exception as exc:
-                raise ServiceError(
-                    502, f"Speech summarization failed ({_describe_exception(exc)})."
-                ) from exc
+            gemini_err: str | None = None
+            if self.engine is not None:
+                try:
+                    summary = await self.engine.summarize_speech(q, speech_text)
+                    return {
+                        "summary": summary.model_dump(),
+                        "char_count": len(speech_text),
+                        "verified_claims": q.verify_claims,
+                    }
+                except Exception as exc:
+                    gemini_err = _describe_exception(exc)
+
+            groq_prompt = (
+                f"Summarize this speech/essay by {q.speaker or 'the speaker'} "
+                f"(title: {q.title or 'Speech'}, date: {q.date or 'Unknown'}). "
+                "Write `overview` as a cohesive 4-6 sentence paragraph directly explaining their views and arguments. "
+                "Extract `claims_and_quotes` (main claims & quotes) and `current_event_views`.\n\n"
+                f"{speech_text[:24000]}"
+            )
+            groq_res = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
+            if groq_res is not None:
+                if gemini_err:
+                    groq_res.omissions_and_caveats.append(
+                        f"Summarized using backup Groq API after Gemini error ({gemini_err})."
+                    )
+                return {
+                    "summary": groq_res.model_dump(),
+                    "char_count": len(speech_text),
+                    "verified_claims": q.verify_claims,
+                    "backup_provider": "groq",
+                }
+
+            hf_para = await self._hf_summarize_text(speech_text)
+            note = (
+                f"Summarized from transcript via {'Hugging Face BART' if hf_para else 'extractive transcript analyzer'} "
+                f"because primary AI was unavailable ({gemini_err or 'Gemini not configured'})."
+            )
+            ext = self._extractive_speech_summary(
+                q, speech_text, provider_note=note, hf_paragraph=hf_para
+            )
             return {
-                "summary": summary.model_dump(),
+                "summary": ext.model_dump(),
                 "char_count": len(speech_text),
                 "verified_claims": q.verify_claims,
+                "fallback_extractive": hf_para is None,
+                "backup_provider": "huggingface_bart" if hf_para else "extractive",
             }
 
-        data, cached = await self.cache.get_or_compute("speech:v1", cache_key, self.default_ttl, _compute)
+        data, cached = await self.cache.get_or_compute(
+            "speech:v2",
+            cache_key,
+            self.default_ttl,
+            _compute,
+            should_cache=lambda v: not v.get("fallback_extractive"),
+        )
         return {**data, "cached": cached}
 
     async def find_speeches(self, q: SpeechSearchRequest) -> dict[str, Any]:
@@ -583,8 +908,6 @@ class CivicService:
         speeches: list[SpeechCandidateItem] | None = None,
     ) -> dict[str, Any]:
         """Generate a Broad Summary covering all discovered speeches for a politician."""
-        if self.engine is None:
-            raise ServiceError(503, "Gemini API credentials not configured.")
         http = self._require_http()
 
         if speeches is None:
@@ -614,30 +937,80 @@ class CivicService:
                 return None
 
         async def _compute() -> dict[str, Any]:
-            assert self.engine is not None
             fetched = await asyncio.gather(*(_fetch_one(s) for s in speeches[:4]))
             transcripts = [f for f in fetched if f is not None]
-            try:
-                summary = await self.engine.summarize_all_speeches(
-                    q.speaker,
-                    speeches,
-                    transcripts=transcripts,
-                    topic=q.topic,
-                    verify_claims=q.verify_claims,
+            gemini_err: str | None = None
+
+            if self.engine is not None:
+                try:
+                    summary = await self.engine.summarize_all_speeches(
+                        q.speaker,
+                        speeches,
+                        transcripts=transcripts,
+                        topic=q.topic,
+                        verify_claims=q.verify_claims,
+                    )
+                    return {
+                        "summary": summary.model_dump(),
+                        "speeches_count": len(speeches),
+                        "transcripts_fetched": len(transcripts),
+                        "verified_claims": q.verify_claims,
+                    }
+                except Exception as exc:
+                    gemini_err = _describe_exception(exc)
+
+            # Backup 1: Groq free-tier API if configured
+            ordered = sort_speeches_newest_first(speeches)
+            groq_prompt = (
+                f"Create a BroadSpeechSummary for {q.speaker} across these speeches/essays.\n"
+                "Write `overview` as a full 1-2 paragraph prose summary directly stating "
+                f"{q.speaker}'s actual views and arguments on policy and current events.\n"
+                "Populate `claims_and_quotes` with main claims and `current_event_views` with dated positions.\n"
+                f"Speeches: {json.dumps([s.model_dump() for s in ordered], ensure_ascii=False)}\n"
+                f"Transcript excerpts: {json.dumps(transcripts, ensure_ascii=False)[:18000]}"
+            )
+            groq_res = await self._groq_summarize_schema(groq_prompt, BroadSpeechSummary)
+            if groq_res is not None:
+                groq_res.speeches_covered = sort_speeches_newest_first(
+                    groq_res.speeches_covered or ordered
                 )
-            except Exception as exc:
-                raise ServiceError(
-                    502, f"Broad speech summarization failed ({_describe_exception(exc)})."
-                ) from exc
+                if gemini_err:
+                    groq_res.omissions_and_caveats.append(
+                        f"Synthesized via backup Groq API after Gemini error ({gemini_err})."
+                    )
+                return {
+                    "summary": groq_res.model_dump(),
+                    "speeches_count": len(speeches),
+                    "transcripts_fetched": len(transcripts),
+                    "verified_claims": q.verify_claims,
+                    "backup_provider": "groq",
+                }
+
+            # Backup 2: Hugging Face BART if HF_TOKEN is set and transcripts exist, else local extractive paragraph
+            combined_for_hf = "\n".join(t.get("excerpt") or "" for t in transcripts)
+            hf_para = await self._hf_summarize_text(combined_for_hf) if combined_for_hf else None
+            note = (
+                f"Generated via {'Hugging Face BART' if hf_para else 'extractive transcript summarizer'} "
+                f"because primary AI was unavailable ({gemini_err or 'Gemini not configured'})."
+            )
+            ext = self._extractive_broad_summary(
+                q, speeches, transcripts, provider_note=note, hf_paragraph=hf_para
+            )
             return {
-                "summary": summary.model_dump(),
+                "summary": ext.model_dump(),
                 "speeches_count": len(speeches),
                 "transcripts_fetched": len(transcripts),
                 "verified_claims": q.verify_claims,
+                "fallback_extractive": hf_para is None,
+                "backup_provider": "huggingface_bart" if hf_para else "extractive",
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech_broad:v2", cache_key, self.default_ttl, _compute
+            "speech_broad:v3",
+            cache_key,
+            self.default_ttl,
+            _compute,
+            should_cache=lambda v: not v.get("fallback_extractive"),
         )
         return {**data, "cached": cached}
 
