@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import re
@@ -228,6 +229,8 @@ class AsyncLoopRunner:
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
         self._ready = threading.Event()
+        self._lock = threading.Lock()
+        self._active_futures: dict[str, set[concurrent.futures.Future[Any]]] = {}
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="civic-async")
         self._thread.start()
         self._ready.wait()
@@ -237,11 +240,43 @@ class AsyncLoopRunner:
         self._ready.set()
         self._loop.run_forever()
 
-    def run(self, coro: Coroutine[Any, Any, T], timeout: float = 180.0) -> T:
+    def run(
+        self,
+        coro: Coroutine[Any, Any, T],
+        timeout: float = 180.0,
+        *,
+        tag: str | None = None,
+    ) -> T:
+        key = tag or "__default__"
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        return future.result(timeout=timeout)
+        with self._lock:
+            self._active_futures.setdefault(key, set()).add(future)
+        try:
+            return future.result(timeout=timeout)
+        finally:
+            with self._lock:
+                bucket = self._active_futures.get(key)
+                if bucket is not None:
+                    bucket.discard(future)
+                    if not bucket:
+                        self._active_futures.pop(key, None)
+
+    def cancel(self, tag: str | None = None) -> int:
+        """Cancel in-flight async tasks for a given tag (or all tags when tag is None)."""
+        with self._lock:
+            if tag is None:
+                targets = [f for bucket in self._active_futures.values() for f in bucket]
+                self._active_futures.clear()
+            else:
+                targets = list(self._active_futures.pop(tag, set()))
+        cancelled = 0
+        for fut in targets:
+            if not fut.done() and fut.cancel():
+                cancelled += 1
+        return cancelled
 
     def close(self) -> None:
+        self.cancel()
         if self._loop.is_running():
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join(timeout=5.0)
