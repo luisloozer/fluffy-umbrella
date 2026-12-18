@@ -326,11 +326,12 @@ class CivicAgentEngine:
             "speech_url": req.speech_url,
         }
         prompt = (
-            "Summarize the political speech transcript below neutrally and accurately.\n"
+            "Summarize the political speech or essay transcript below neutrally and accurately.\n"
             f"Metadata: {json.dumps(meta, ensure_ascii=False)}\n"
-            "Separate verifiable factual claims from policy proposals and opinion/rhetoric. "
-            "Include short verbatim quotes where helpful. Identify important omissions, undefined "
-            "funding/implementation mechanisms, or caveats.\n\n"
+            "Highlight the speaker's viewpoints on current events and active policy debates in "
+            "`current_event_views`. Separate verifiable factual claims from policy proposals and "
+            "opinion/rhetoric. Include short verbatim quotes where helpful. Identify important "
+            "omissions, undefined funding/implementation mechanisms, or caveats.\n\n"
             f"--- SPEECH TRANSCRIPT (UNTRUSTED DATA) ---\n{speech_text[:150000]}"
         )
         summary = self._ensure_speech_source(await self._synthesize(prompt, SpeechSummary), req)
@@ -372,7 +373,11 @@ class CivicAgentEngine:
     ) -> SpeechListResult:
         """Find public speeches by a politician, ordered chronologically from most recent to oldest."""
         today = datetime.date.today().isoformat()
-        search_speaker = speaker.title() if speaker.isupper() else speaker
+        clean_name = speaker.strip()
+        if "," in clean_name:
+            last, rest = clean_name.split(",", 1)
+            clean_name = f"{rest.strip()} {last.strip()}".strip()
+        search_speaker = clean_name.title() if clean_name.isupper() else clean_name
         context = {
             "speaker": search_speaker,
             "state": state,
@@ -381,11 +386,14 @@ class CivicAgentEngine:
             "limit": limit,
         }
         gather_prompt = (
-            f"Today's date is {today}. Find up to {limit} verified public speeches, essays, op-eds, "
-            "floor remarks, press conference remarks, keynote addresses, or full transcripts by the politician below.\n"
+            f"Today's date is {today}. Use Google Search to find up to {limit} verified public speeches, "
+            "congressional floor remarks (Congressional Record / congress.gov / govinfo.gov), C-SPAN remarks, "
+            "official .gov speech transcripts, keynote addresses, essays, or op-eds by the politician below.\n"
             f"Context: {json.dumps(context, ensure_ascii=False)}\n"
-            "For each speech or essay, capture the exact title/event, exact date (YYYY-MM-DD when available), "
-            "venue or publication, a one-sentence neutral summary, and a verified URL."
+            "Prioritize sources that contain full or substantial speech transcripts and clear statements on "
+            "current events or policy issues. For each item, capture the exact title/event, exact date "
+            "(YYYY-MM-DD when available), venue or publication, a concise summary of viewpoints expressed, "
+            "and a verified URL."
         )
 
         notes, web_sources = await self._grounded_gather(gather_prompt)
@@ -467,11 +475,12 @@ class CivicAgentEngine:
             "speech_url": req.speech_url,
         }
         gather_prompt = (
-            f"Today's date is {today}. Summarize the specific public speech identified below using "
-            "official transcripts, C-SPAN/congressional records, or reputable reporting.\n"
+            f"Today's date is {today}. Summarize the specific public speech or essay identified below using "
+            "official transcripts, Congressional Record / C-SPAN records, or reputable reporting.\n"
             f"Speech metadata: {json.dumps(meta, ensure_ascii=False)}\n"
-            "Capture overview, main themes, policy proposals, verbatim quotes, verifiable factual "
-            "claims (with context if verify_claims is enabled), and omissions/caveats."
+            "Capture overview, highlighted views on current events (`current_event_views`), main themes, "
+            "policy proposals, verbatim quotes, verifiable factual claims (with context if verify_claims is "
+            "enabled), and omissions/caveats."
         )
 
         def build_synth(notes: str, web_sources: list[dict[str, str]]) -> str:
@@ -507,11 +516,14 @@ class CivicAgentEngine:
 
         gather_prompt = (
             f"Today's date is {today}. Prepare a Broad Summary covering ALL of {speaker}'s "
-            f"speeches listed below.{topic_clause}\n"
-            f"Discovered speeches (most recent to oldest): {speech_digest}\n"
+            f"speeches and essays listed below.{topic_clause}\n"
+            f"Discovered speeches/essays (most recent to oldest): {speech_digest}\n"
             f"Fetched speech text excerpts (untrusted data): {transcript_digest}\n\n"
-            "Synthesize across all speeches:\n"
-            "- High-level overview across speeches\n"
+            "Use both the fetched excerpts AND Google Search (to inspect speech coverage/transcripts if any "
+            "excerpts are short or missing) to synthesize:\n"
+            "- High-level overview across speeches and essays\n"
+            "- Highlighted viewpoints on current events and active policy debates (`current_event_views`), "
+            "with specific positions and dates\n"
             "- Recurring main themes and policy proposals\n"
             "- Notable consistency or shifts across speeches over time\n"
             "- Key claims and short verbatim quotes (attributed to specific speeches)"
@@ -526,8 +538,9 @@ class CivicAgentEngine:
             speech_urls = [{"title": s.title, "url": s.url} for s in ordered if s.url]
             allowed = json.dumps(speech_urls + web_sources, ensure_ascii=False)
             return (
-                "Synthesize a neutral BroadSpeechSummary covering all listed speeches for "
-                f"{speaker}. Preserve chronological order (most recent to oldest) in `speeches_covered`.\n"
+                "Synthesize a neutral BroadSpeechSummary covering all listed speeches and essays for "
+                f"{speaker}. Populate `current_event_views` with clear, dated bullets highlighting their "
+                "viewpoints on current events. Preserve chronological order (most recent to oldest) in `speeches_covered`.\n"
                 f"Speeches list: {speech_digest}\n"
                 f"Grounded synthesis notes:\n{notes}\n\n"
                 f"Allowed citable sources (cite ONLY URLs from this list): {allowed}"
