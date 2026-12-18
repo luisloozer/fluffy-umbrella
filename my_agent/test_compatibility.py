@@ -624,7 +624,7 @@ class MergedCompatibilityTests(unittest.TestCase):
             "We must protect Medicare and lower prescription drug costs for working families while growing jobs and the economy."
         )
         self.assertTrue(any("Healthcare" in p for p in patterns))
-        self.assertTrue(any("Economy & Jobs" in p for p in patterns))
+        self.assertTrue(any(p.startswith("Economy") for p in patterns))
 
         groq_broad = BroadSpeechSummary(
             speaker="Jane Doe",
@@ -683,6 +683,61 @@ class MergedCompatibilityTests(unittest.TestCase):
         validated = BroadSpeechSummary.model_validate(coerced)
         self.assertEqual(validated.claims_and_quotes[0].kind, "verifiable_fact_claim")
         self.assertEqual(validated.sources[0].source_type, "news")
+
+    def test_issue_sections_coercion_boilerplate_cleaning_and_extractive_sections(self) -> None:
+        from retrieval import clean_transcript_text
+        from service import _build_extractive_issue_sections, _coerce_summary_payload
+
+        dirty = (
+            "Jobs Volunteer About Blog Events Projects Help Donate Contact "
+            "Rick Scott Remarks at CPAC CSPAN February 21, 2025 5:52am-6:04am EST 5:52 am >> "
+            "We must balance the federal budget and stop reckless spending that drives inflation. "
+            "Sponsor: Conservative Political Action Conference TOPIC FREQUENCY Washington 12 , Us 10 , Trump 5 ,"
+        )
+        cleaned = clean_transcript_text(dirty)
+        self.assertNotIn("TOPIC FREQUENCY", cleaned)
+        self.assertNotIn("Volunteer About Blog", cleaned)
+        self.assertNotIn(">>", cleaned)
+        self.assertIn("balance the federal budget", cleaned)
+
+        coerced = _coerce_summary_payload(
+            {
+                "speaker": "Rick Scott",
+                "overview": "He argues for fiscal restraint.",
+                "issue_sections": [
+                    {
+                        "heading": "Economy, inflation, and affordability",
+                        "thesis": "Scott argues the U.S. faces an affordability crisis.",
+                        "main_arguments": "Federal spending contributes to inflation.",
+                        "dated_examples": ["In a September 29, 2026 floor speech, he presented Rescuing America."],
+                    }
+                ],
+                "overall_positions": "Economic policy: Reduce government spending.",
+            },
+            BroadSpeechSummary,
+        )
+        validated = BroadSpeechSummary.model_validate(coerced)
+        self.assertTrue(validated.issue_sections[0].heading.startswith("A. "))
+        self.assertEqual(validated.issue_sections[0].main_arguments, ["Federal spending contributes to inflation."])
+        self.assertEqual(validated.overall_positions, ["Economic policy: Reduce government spending."])
+        self.assertIn("Rick Scott", validated.attribution_note or "")
+
+        speeches = [
+            SpeechCandidateItem(
+                title="Sen. Rick Scott Details Plan to Rescue America on Senate Floor",
+                date="2026-09-29",
+                url="https://www.rickscott.senate.gov/rescue",
+                summary_snippet="Calls for balancing the budget, cutting regulations, and creating private-sector jobs.",
+            )
+        ]
+        sections, overall = _build_extractive_issue_sections("Rick Scott", speeches, dirty)
+        self.assertTrue(sections)
+        self.assertTrue(overall)
+        rendered = " ".join(
+            [s.thesis for s in sections] + [a for s in sections for a in s.main_arguments]
+        )
+        self.assertNotIn("TOPIC FREQUENCY", rendered)
+        self.assertNotIn("Volunteer", rendered)
 
 
 if __name__ == "__main__":
