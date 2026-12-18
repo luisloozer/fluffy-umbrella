@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import tempfile
 import threading
@@ -95,6 +96,7 @@ else:
     from translater_tools import translate_text as free_translate_text
 
 T = TypeVar("T")
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
 TRANSLATE_TTL = 24 * 3600
@@ -357,14 +359,42 @@ class CivicService:
         key = q.model_dump_json()
 
         async def _compute() -> dict[str, Any]:
-            official = await fetch_official_records(
-                http, self.cache, q.politician, q.state, q.cycle
-            )
+            try:
+                official = await fetch_official_records(
+                    http, self.cache, q.politician, q.state, q.cycle
+                )
+            except Exception as exc:
+                logger.exception("Current-event official-record retrieval failed")
+                raise ServiceError(
+                    502, "Could not retrieve official records. Check Streamlit server logs."
+                ) from exc
             assert self.engine is not None
             try:
                 views = await self.engine.summarize_current_event_views(q, official)
             except Exception as exc:
-                raise ServiceError(502, "Failed to synthesize current-event views.") from exc
+                # The traceback (including the original exception) stays in server logs.
+                logger.exception(
+                    "Current-event Gemini synthesis failed: %s", _describe_exception(exc)
+                )
+                code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+                message = str(exc).casefold()
+                if code == 429 or "resource_exhausted" in message or "429" in message:
+                    reason = "Gemini quota or rate limit reached (429)."
+                elif code in (401, 403):
+                    reason = "Gemini API authentication or permissions failed."
+                elif code == 404 or "model not found" in message:
+                    reason = "Gemini model unavailable or not found."
+                elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+                    reason = "Gemini request timed out."
+                elif code == 400:
+                    reason = "Gemini rejected the request (400)."
+                elif isinstance(code, int) and code >= 500:
+                    reason = "Gemini service temporarily unavailable."
+                else:
+                    reason = "Unexpected AI response or processing error."
+                raise ServiceError(
+                    502, f"Failed to synthesize current-event views. {reason} See server logs."
+                ) from exc
             return {
                 "query": q.model_dump(),
                 "records": official,
