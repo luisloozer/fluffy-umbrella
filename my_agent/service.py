@@ -658,7 +658,10 @@ class CivicService:
 
         async def _compute() -> dict[str, Any]:
             gemini_err: str | None = None
-            if self.engine is not None:
+            prefer_groq = bool(get_secret("GROQ_API_KEY")) and (
+                self.engine is None or not self.engine.has_healthy_model()
+            )
+            if self.engine is not None and not prefer_groq:
                 try:
                     summary = await self.engine.summarize_speech(q, speech_text)
                     return {
@@ -737,6 +740,8 @@ class CivicService:
         async def _run_ai_search() -> tuple[SpeechListResult | None, str | None]:
             if self.engine is None:
                 return None, None
+            if not self.engine.has_healthy_model():
+                return None, "Gemini temporarily in cooldown after recent 429/503"
             try:
                 res = await self.engine.discover_speeches(
                     q.speaker,
@@ -750,10 +755,19 @@ class CivicService:
                 return None, _describe_exception(exc)
 
         async def _compute() -> dict[str, Any]:
-            api_res, (ai_res, ai_err) = await asyncio.gather(
-                _run_official_api_search(),
-                _run_ai_search(),
-            )
+            api_task = asyncio.create_task(_run_official_api_search())
+            ai_task = asyncio.create_task(_run_ai_search())
+            api_res = await api_task
+            api_count = len(api_res.get("speeches") or [])
+            if api_count >= 4:
+                # We already have plenty of fast, dated speeches; cap extra wait for Gemini search.
+                try:
+                    ai_res, ai_err = await asyncio.wait_for(ai_task, timeout=6.0)
+                except asyncio.TimeoutError:
+                    ai_task.cancel()
+                    ai_res, ai_err = None, None
+            else:
+                ai_res, ai_err = await ai_task
 
             merged: list[SpeechCandidateItem] = []
             seen_urls: set[str] = set()
@@ -837,7 +851,7 @@ class CivicService:
             return result.model_dump()
 
         data, cached = await self.cache.get_or_compute(
-            "speech_list:v2",
+            "speech_list:v3",
             cache_key,
             self.default_ttl,
             _compute,
@@ -849,9 +863,9 @@ class CivicService:
         self,
         candidates: list[dict[str, Any]],
         *,
-        max_check: int = 40,
+        max_check: int = 15,
     ) -> dict[str, Any]:
-        """Probe speech APIs for candidates and return only those with available speech data."""
+        """Probe speech APIs for candidates quickly and return those with available speech data."""
         http = self._require_http()
         if not candidates:
             return {
@@ -869,9 +883,23 @@ class CivicService:
             rank = 0 if "congress" in src else (1 if "fec" in src else 2)
             return (rank, (cand.get("name") or "").casefold())
 
+        def _is_congress_member(cand: dict[str, Any]) -> bool:
+            src = (cand.get("source") or "").casefold()
+            office_cf = (cand.get("office") or "").casefold()
+            return "congress" in src or "u.s. senator" in office_cf or "u.s. representative" in office_cf
+
         ordered = sorted(candidates, key=_priority)
         to_check = ordered[:max_check]
-        sem = asyncio.Semaphore(8)
+        remaining_congress = [
+            {
+                **c,
+                "speech_count": 0,
+                "speech_sources": ["Google News RSS / Congress"],
+            }
+            for c in ordered[max_check:]
+            if _is_congress_member(c)
+        ]
+        sem = asyncio.Semaphore(5)
 
         async def _probe(cand: dict[str, Any]) -> dict[str, Any] | None:
             name = (cand.get("name") or "").strip()
@@ -880,16 +908,19 @@ class CivicService:
             rq = cand.get("research_query") or {}
             async with sem:
                 try:
-                    res = await fetch_official_speeches(
-                        http,
-                        self.cache,
-                        name,
-                        state=rq.get("state"),
-                        office=cand.get("office"),
-                        limit=5,
+                    res = await asyncio.wait_for(
+                        fetch_official_speeches(
+                            http,
+                            self.cache,
+                            name,
+                            state=rq.get("state"),
+                            office=cand.get("office"),
+                            limit=5,
+                        ),
+                        timeout=4.5,
                     )
                 except Exception:
-                    return None
+                    res = {"speeches": [], "sources_used": []}
             speeches = res.get("speeches") or []
             if speeches:
                 return {
@@ -897,10 +928,7 @@ class CivicService:
                     "speech_count": len(speeches),
                     "speech_sources": res.get("sources_used") or [],
                 }
-            src = (cand.get("source") or "").casefold()
-            office_cf = (cand.get("office") or "").casefold()
-            is_congress = "congress" in src or "u.s. senator" in office_cf or "u.s. representative" in office_cf
-            if self.engine is not None and is_congress:
+            if self.engine is not None and _is_congress_member(cand):
                 return {
                     **cand,
                     "speech_count": 0,
@@ -909,7 +937,7 @@ class CivicService:
             return None
 
         probed = await asyncio.gather(*(_probe(c) for c in to_check))
-        available = [p for p in probed if p is not None]
+        available = [p for p in probed if p is not None] + remaining_congress
         available.sort(
             key=lambda c: (
                 -(c.get("speech_count") or 0),
@@ -920,7 +948,7 @@ class CivicService:
 
         return {
             "candidates": available,
-            "checked_count": len(to_check),
+            "checked_count": len(to_check) + len(remaining_congress),
             "total_count": len(candidates),
             "hidden_count": len(candidates) - len(available),
             "insufficient_data": len(available) < 3,
@@ -928,11 +956,9 @@ class CivicService:
         }
 
     def _active_speech_api_names(self) -> list[str]:
-        names = ["Internet Archive", "Federal Register", "Wikisource"]
+        names = ["Google News RSS", "Internet Archive", "Wikisource", "Federal Register"]
         if get_secret("GOVINFO_API_KEY"):
             names.insert(0, "GovInfo (CREC/CPD)")
-        if get_secret("CONGRESS_API_KEY"):
-            names.insert(1 if get_secret("GOVINFO_API_KEY") else 0, "Congress.gov (CREC)")
         if self.engine is not None:
             names.append("Google Search (Transcripts)")
         return names
@@ -963,20 +989,28 @@ class CivicService:
         cache_key = f"{q.model_dump_json()}|{','.join(s.url for s in speeches)}"
 
         async def _fetch_one(item: SpeechCandidateItem) -> dict[str, str] | None:
-            if not item.url:
+            url = (item.url or "").strip()
+            if not url:
+                return None
+            # Skip slow JS/video landing pages that do not expose clean direct transcript HTML.
+            low = url.casefold()
+            if "news.google.com/rss/articles/" in low or "archive.org/details/" in low:
                 return None
             try:
-                txt = await fetch_speech_text(http, item.url)
-                return {"title": item.title, "date": item.date, "url": item.url, "excerpt": txt[:4500]}
+                txt = await asyncio.wait_for(fetch_speech_text(http, url), timeout=4.5)
+                return {"title": item.title, "date": item.date, "url": url, "excerpt": txt[:4500]}
             except Exception:
                 return None
 
         async def _compute() -> dict[str, Any]:
-            fetched = await asyncio.gather(*(_fetch_one(s) for s in speeches[:4]))
+            fetched = await asyncio.gather(*(_fetch_one(s) for s in speeches[:3]))
             transcripts = [f for f in fetched if f is not None]
             gemini_err: str | None = None
+            prefer_groq = bool(get_secret("GROQ_API_KEY")) and (
+                self.engine is None or not self.engine.has_healthy_model()
+            )
 
-            if self.engine is not None:
+            if self.engine is not None and not prefer_groq:
                 try:
                     summary = await self.engine.summarize_all_speeches(
                         q.speaker,
