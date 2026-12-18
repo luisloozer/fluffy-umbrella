@@ -96,8 +96,11 @@ def _describe_exception(exc: Exception) -> str:
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return "request timed out"
     code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-    if code == 429:
-        return "Gemini API quota or rate limit exceeded (HTTP 429)"
+    if code == 429 or "429" in str(exc) or "resource_exhausted" in str(exc).casefold():
+        return (
+            "Gemini API quota or rate limit exceeded (HTTP 429) — wait ~30–60s or check "
+            "your Google AI Studio quota/billing"
+        )
     if code in (401, 403):
         return f"Gemini API authentication/permission failed (HTTP {code})"
     if code == 404:
@@ -606,13 +609,13 @@ class CivicService:
                 return None
             try:
                 txt = await fetch_speech_text(http, item.url)
-                return {"title": item.title, "date": item.date, "url": item.url, "excerpt": txt[:12000]}
+                return {"title": item.title, "date": item.date, "url": item.url, "excerpt": txt[:4500]}
             except Exception:
                 return None
 
         async def _compute() -> dict[str, Any]:
             assert self.engine is not None
-            fetched = await asyncio.gather(*(_fetch_one(s) for s in speeches[:5]))
+            fetched = await asyncio.gather(*(_fetch_one(s) for s in speeches[:4]))
             transcripts = [f for f in fetched if f is not None]
             try:
                 summary = await self.engine.summarize_all_speeches(
