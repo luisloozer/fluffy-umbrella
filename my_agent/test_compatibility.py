@@ -53,7 +53,7 @@ class MergedCompatibilityTests(unittest.TestCase):
     def test_adk_root_agent_uses_unified_model_and_15_tools(self) -> None:
         self.assertIsNotNone(agent.root_agent)
         self.assertEqual(len(agent.CIVIC_TOOLS), 15)
-        self.assertEqual(agent.root_agent.model, get_secret("GEMINI_MODEL", "gemini-flash-latest"))
+        self.assertEqual(agent.root_agent.model, get_secret("GEMINI_MODEL", "gemini-3.8-flash"))
 
     def test_glossary_guidance_detects_contested_and_bill_terms(self) -> None:
         res = get_translation_glossary("This bill addresses estate tax and gerrymandering.", "es")
@@ -445,6 +445,45 @@ class MergedCompatibilityTests(unittest.TestCase):
             res = asyncio.run(_run())
             self.assertEqual([c["name"] for c in res["candidates"]], ["Rep. Gamma"])
             self.assertIn("Google Search (Transcripts)", res["candidates"][0]["speech_sources"])
+
+    def test_model_404_automatically_falls_back_to_gemini_38_flash(self) -> None:
+        import asyncio
+
+        class _NotFoundError(Exception):
+            status_code = 404
+
+        class _FallbackModels:
+            def __init__(self) -> None:
+                self.models_tried: list[str] = []
+
+            async def generate_content(self, **kwargs):
+                model = kwargs["model"]
+                self.models_tried.append(model)
+                if model == "gemini-flash-latest":
+                    raise _NotFoundError("404 NOT_FOUND: models/gemini-flash-latest is not found")
+                return SimpleNamespace(
+                    parsed=SpeechListResult(
+                        speaker="Jane Doe",
+                        speeches=[
+                            SpeechCandidateItem(
+                                title="Floor Speech",
+                                date="2026-10-01",
+                                url="https://example.com/speech",
+                            )
+                        ],
+                    ),
+                    text="notes",
+                    candidates=[],
+                )
+
+        fake_models = _FallbackModels()
+        fake_client = SimpleNamespace(vertexai=False, aio=SimpleNamespace(models=fake_models))
+        with patch.dict(os.environ, {"GEMINI_MODEL": "gemini-flash-latest"}, clear=False):
+            engine = CivicAgentEngine(fake_client)  # type: ignore[arg-type]
+            res = asyncio.run(engine.discover_speeches("Jane Doe"))
+            self.assertEqual(len(res.speeches), 1)
+            self.assertIn("gemini-flash-latest", fake_models.models_tried)
+            self.assertEqual(engine.search_model, "gemini-3.8-flash")
 
 
 if __name__ == "__main__":
