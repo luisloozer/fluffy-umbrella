@@ -290,16 +290,6 @@ def _load_speeches_for_candidate(
     topic: str | None = None,
     from_ballot: bool = False,
 ) -> None:
-    st.session_state["speech_candidate"] = {
-        "name": speaker,
-        "state": state,
-        "office": office,
-        "topic": topic,
-    }
-    st.session_state["politician_speech_output"] = None
-    if from_ballot:
-        st.session_state["ballot_speech_active"] = True
-        st.session_state["speech_input_mode"] = "Politician / Ballot Candidate"
     req = SpeechSearchRequest(
         speaker=speaker,
         state=state if state and len(state) == 2 else None,
@@ -307,7 +297,18 @@ def _load_speeches_for_candidate(
         topic=topic or None,
         limit=10,
     )
-    st.session_state["discovered_speeches"] = run_async(service.find_speeches(req))
+    discovered = run_async(service.find_speeches(req))
+    st.session_state["speech_candidate"] = {
+        "name": speaker,
+        "state": state,
+        "office": office,
+        "topic": topic,
+    }
+    st.session_state["politician_speech_output"] = None
+    st.session_state["discovered_speeches"] = discovered
+    if from_ballot:
+        st.session_state["ballot_speech_active"] = True
+        st.session_state["speech_input_mode"] = "Politician / Ballot Candidate"
 
 
 def _render_politician_speech_panel(key_ns: str, active_lang: str) -> None:
@@ -321,6 +322,8 @@ def _render_politician_speech_panel(key_ns: str, active_lang: str) -> None:
     speaker = cand["name"]
     subtitle = " · ".join(p for p in (cand.get("office"), cand.get("state")) if p)
     st.markdown(f"#### Speeches for {speaker}" + (f" ({subtitle})" if subtitle else ""))
+    if discovered.get("notes"):
+        st.caption(discovered["notes"])
 
     if not speeches:
         st.info("No verified public speeches were found for this politician.")
@@ -389,6 +392,8 @@ def _render_politician_speech_panel(key_ns: str, active_lang: str) -> None:
                 st.session_state["politician_speech_output"] = {"is_broad": False, "summary": res["summary"]}
             except (ValidationError, ServiceError) as exc:
                 st.error(getattr(exc, "detail", str(exc)))
+            except TimeoutError:
+                st.error("Speech discovery timed out. Please try again.")
 
     output = st.session_state.get("politician_speech_output")
     if output:
@@ -441,8 +446,12 @@ def _render_person_action_row(
                     office=rq.get("office"),
                     from_ballot=from_ballot,
                 )
-        except ServiceError as exc:
-            st.error(exc.detail)
+        except (ValidationError, ServiceError) as exc:
+            st.error(getattr(exc, "detail", str(exc)))
+        except TimeoutError:
+            st.error("Speech discovery timed out. Please try again.")
+        except Exception as exc:
+            st.error(f"Could not discover speeches: {exc}")
 
 
 # --- Tab 1: My Ballot & Representatives ---
@@ -734,6 +743,8 @@ with tab_speech:
                     )
             except (ValidationError, ServiceError) as exc:
                 st.error(getattr(exc, "detail", str(exc)))
+            except TimeoutError:
+                st.error("Speech discovery timed out. Please try again.")
 
         _render_politician_speech_panel("tab", active_lang)
 
