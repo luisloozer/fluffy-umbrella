@@ -381,11 +381,11 @@ class CivicAgentEngine:
             "limit": limit,
         }
         gather_prompt = (
-            f"Today's date is {today}. Find up to {limit} verified public speeches, floor remarks, "
-            "press conference remarks, keynote addresses, or full speech transcripts by the politician below.\n"
+            f"Today's date is {today}. Find up to {limit} verified public speeches, essays, op-eds, "
+            "floor remarks, press conference remarks, keynote addresses, or full transcripts by the politician below.\n"
             f"Context: {json.dumps(context, ensure_ascii=False)}\n"
-            "For each speech, capture the exact title/event, exact date (YYYY-MM-DD when available), "
-            "venue or occasion, a one-sentence neutral summary, and a verified URL."
+            "For each speech or essay, capture the exact title/event, exact date (YYYY-MM-DD when available), "
+            "venue or publication, a one-sentence neutral summary, and a verified URL."
         )
 
         notes, web_sources = await self._grounded_gather(gather_prompt)
