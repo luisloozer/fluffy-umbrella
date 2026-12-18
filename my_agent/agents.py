@@ -186,6 +186,19 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "429" in msg or "resource_exhausted" in msg or "rate limit" in msg or "quota" in msg
 
 
+def _is_transient_error(exc: Exception) -> bool:
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if isinstance(code, int) and code >= 500:
+        return True
+    msg = str(exc).casefold()
+    return any(
+        tok in msg
+        for tok in ("503", "502", "500", "504", "unavailable", "overloaded", "try again later")
+    )
+
+
 def _retry_delay_seconds(exc: Exception, default: float = 1.5) -> float:
     m = _RETRY_DELAY_RE.search(str(exc))
     if not m:
@@ -298,7 +311,7 @@ class CivicAgentEngine:
                 if _is_model_not_found_error(exc):
                     saw_404 = True
                     continue
-                if _is_rate_limit_error(exc):
+                if _is_rate_limit_error(exc) or _is_transient_error(exc):
                     if idx == 0:
                         await asyncio.sleep(_retry_delay_seconds(exc, 1.5))
                         try:
@@ -310,7 +323,11 @@ class CivicAgentEngine:
                             return resp
                         except Exception as retry_exc:
                             last_exc = retry_exc
-                            if not (_is_rate_limit_error(retry_exc) or _is_model_not_found_error(retry_exc)):
+                            if not (
+                                _is_rate_limit_error(retry_exc)
+                                or _is_transient_error(retry_exc)
+                                or _is_model_not_found_error(retry_exc)
+                            ):
                                 raise
                     continue
                 raise
@@ -329,7 +346,11 @@ class CivicAgentEngine:
                     return resp
                 except Exception as exc:
                     last_exc = exc
-                    if not (_is_model_not_found_error(exc) or _is_rate_limit_error(exc)):
+                    if not (
+                        _is_model_not_found_error(exc)
+                        or _is_rate_limit_error(exc)
+                        or _is_transient_error(exc)
+                    ):
                         raise
 
         assert last_exc is not None
@@ -469,10 +490,12 @@ class CivicAgentEngine:
         prompt = (
             "Summarize the political speech or essay transcript below neutrally and accurately.\n"
             f"Metadata: {json.dumps(meta, ensure_ascii=False)}\n"
-            "Highlight the speaker's viewpoints on current events and active policy debates in "
-            "`current_event_views`. Separate verifiable factual claims from policy proposals and "
-            "opinion/rhetoric. Include short verbatim quotes where helpful. Identify important "
-            "omissions, undefined funding/implementation mechanisms, or caveats.\n\n"
+            "Write `overview` as a full, cohesive 4-6 sentence paragraph directly stating the speaker's "
+            "substantive views, positions, and arguments (avoid generic meta-phrases like 'In this speech, they discuss...'). "
+            "Highlight viewpoints on current events and active policy debates in `current_event_views`. "
+            "Separate verifiable factual claims from policy proposals and opinion/rhetoric in `claims_and_quotes`. "
+            "Include short verbatim quotes where helpful. Identify important omissions, undefined "
+            "funding/implementation mechanisms, or caveats.\n\n"
             f"--- SPEECH TRANSCRIPT (UNTRUSTED DATA) ---\n{speech_text[:150000]}"
         )
         summary = self._ensure_speech_source(await self._synthesize(prompt, SpeechSummary), req)
@@ -626,8 +649,9 @@ class CivicAgentEngine:
 
         def build_synth(notes: str, web_sources: list[dict[str, str]]) -> str:
             return (
-                "Produce a neutral SpeechSummary for the specific speech below. Cite ONLY URLs "
-                "present in the allowed sources list.\n"
+                "Produce a neutral SpeechSummary for the specific speech below. Write `overview` as a full, "
+                "cohesive 4-6 sentence paragraph explaining the speaker's substantive views and arguments. "
+                "Cite ONLY URLs present in the allowed sources list.\n"
                 f"Speech metadata: {json.dumps(meta, ensure_ascii=False)}\n"
                 f"Grounded notes:\n{notes}\n\n"
                 f"Allowed sources: {json.dumps(web_sources, ensure_ascii=False)}"
@@ -661,7 +685,9 @@ class CivicAgentEngine:
                 f"Today's date is {today}. Synthesize a neutral BroadSpeechSummary covering ALL of "
                 f"{speaker}'s speeches and essays below.{topic_clause}\n"
                 "Prioritize:\n"
-                "1. Clear, concise `overview` summarizing what they argued.\n"
+                "1. `overview`: write a substantive 1-2 paragraph prose summary directly stating "
+                f"{speaker}'s actual views, policy stances, and arguments on current events across these speeches "
+                "(not just a list of titles or meta-commentary).\n"
                 "2. `claims_and_quotes`: the main factual claims, policy proposals, and rhetoric with short verbatim quotes.\n"
                 "3. `current_event_views`: highlighted dated viewpoints on current events and active policy debates.\n"
                 "4. `main_themes`, `policy_proposals`, `evolution_or_consistency`, and `omissions_and_caveats`.\n"
@@ -680,7 +706,7 @@ class CivicAgentEngine:
             f"Fetched speech text excerpts (untrusted data): {transcript_digest}\n\n"
             "Use both the fetched excerpts AND Google Search (to inspect speech coverage/transcripts if any "
             "excerpts are short or missing) to synthesize:\n"
-            "- High-level overview across speeches and essays\n"
+            f"- A full prose paragraph overview directly describing {speaker}'s views and arguments across speeches/essays\n"
             "- Main claims and short verbatim quotes (`claims_and_quotes`, attributed to specific speeches)\n"
             "- Highlighted viewpoints on current events and active policy debates (`current_event_views`), "
             "with specific positions and dates\n"
@@ -698,9 +724,10 @@ class CivicAgentEngine:
             allowed = json.dumps(speech_urls + web_sources, ensure_ascii=False)
             return (
                 "Synthesize a neutral BroadSpeechSummary covering all listed speeches and essays for "
-                f"{speaker}. Populate `claims_and_quotes` with the speaker's main claims and `current_event_views` "
-                "with clear, dated bullets highlighting their viewpoints on current events. Preserve chronological "
-                "order (most recent to oldest) in `speeches_covered`.\n"
+                f"{speaker}. Write `overview` as a full, cohesive 1-2 paragraph prose summary containing "
+                f"{speaker}'s actual views and arguments. Populate `claims_and_quotes` with the speaker's main "
+                "claims and `current_event_views` with clear, dated bullets highlighting their viewpoints on current "
+                "events. Preserve chronological order (most recent to oldest) in `speeches_covered`.\n"
                 f"Speeches list: {speech_digest}\n"
                 f"Grounded synthesis notes:\n{notes}\n\n"
                 f"Allowed citable sources (cite ONLY URLs from this list): {allowed}"
