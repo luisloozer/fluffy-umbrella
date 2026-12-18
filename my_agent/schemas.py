@@ -289,6 +289,19 @@ class SpeechListResult(BaseModel):
     sources: list[AttributedSource] = Field(default_factory=list)
 
 
+class StateCandidateItem(BaseModel):
+    name: str
+    party: str | None = None
+    office: str
+    url: str | None = None
+    source: str = "Web Search"
+
+
+class StateCandidateList(BaseModel):
+    state: str
+    candidates: list[StateCandidateItem] = Field(default_factory=list)
+
+
 class BroadSpeechSummary(BaseModel):
     speaker: str
     overview: str
