@@ -5,6 +5,8 @@ import datetime
 import ipaddress
 import re
 import socket
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -1085,13 +1087,14 @@ async def _fetch_govinfo_speeches(
         "query": " ".join(query_parts),
         "pageSize": min(max(limit, 1), 15),
         "offsetMark": "*",
-        "sorts": [{"field": "score", "sortOrder": "DESC"}],
+        "sorts": [{"field": "publishdate", "sortOrder": "DESC"}],
     }
     try:
         resp = await client.post(
             "https://api.govinfo.gov/search",
             headers={"X-Api-Key": api_key, "Content-Type": "application/json"},
             json=payload,
+            timeout=6.0,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -1157,14 +1160,16 @@ async def _fetch_internet_archive_speeches(
         ("fl[]", "date"),
         ("fl[]", "creator"),
         ("fl[]", "description"),
-        ("rows", min(max(limit, 1), 10)),
+        ("sort[]", "date desc"),
+        ("rows", min(max(limit, 1), 8)),
         ("output", "json"),
     ]
     try:
         resp = await client.get(
             "https://archive.org/advancedsearch.php",
             params=params,
-            headers={"User-Agent": "CivicBrief/2.2 (non-partisan-civic-research)"},
+            headers={"User-Agent": "CivicBrief/2.3 (non-partisan-civic-research)"},
+            timeout=6.0,
         )
         resp.raise_for_status()
         docs = (resp.json().get("response") or {}).get("docs") or []
@@ -1221,7 +1226,11 @@ async def _fetch_federal_register_speeches(
         ("fields[]", "president"),
     ]
     try:
-        resp = await client.get("https://www.federalregister.gov/api/v1/documents.json", params=params)
+        resp = await client.get(
+            "https://www.federalregister.gov/api/v1/documents.json",
+            params=params,
+            timeout=5.0,
+        )
         resp.raise_for_status()
         results = resp.json().get("results") or []
     except (httpx.HTTPError, ValueError) as exc:
@@ -1277,7 +1286,8 @@ async def _fetch_wikisource_speeches(
         resp = await client.get(
             "https://en.wikisource.org/w/api.php",
             params=params,
-            headers={"User-Agent": "CivicBrief/2.2 (non-partisan-civic-research)"},
+            headers={"User-Agent": "CivicBrief/2.3 (non-partisan-civic-research)"},
+            timeout=5.0,
         )
         resp.raise_for_status()
         hits = (resp.json().get("query") or {}).get("search") or []
@@ -1309,89 +1319,75 @@ async def _fetch_wikisource_speeches(
     return items, None
 
 
-async def _fetch_congress_crec_speeches(
+_RSS_SPEECH_KW_RE = re.compile(
+    r"\b(speech|remarks|address|transcript|floor|keynote|essay|op-ed|statement|farewell|senate|house|congress)\b",
+    re.IGNORECASE,
+)
+
+
+async def _fetch_google_news_speeches(
     client: httpx.AsyncClient,
-    cache: CacheStore,
     speaker: str,
     topic: str | None,
     limit: int,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Scan recent Congress.gov Daily Congressional Record articles for speaker mentions."""
-    congress_key = get_secret("CONGRESS_API_KEY")
-    if not congress_key:
-        return [], None
-
-    async def _load_recent_articles() -> list[dict[str, Any]]:
-        try:
-            issues_resp = await client.get(
-                "https://api.congress.gov/v3/daily-congressional-record",
-                params={"format": "json", "limit": 10},
-                headers={"X-Api-Key": congress_key},
-            )
-            issues_resp.raise_for_status()
-            issues = issues_resp.json().get("dailyCongressionalRecord") or []
-        except (httpx.HTTPError, ValueError):
-            return []
-
-        async def _fetch_issue_articles(iss: dict[str, Any]) -> list[dict[str, Any]]:
-            vol = iss.get("volumeNumber")
-            num = iss.get("issueNumber")
-            if not vol or not num:
-                return []
-            try:
-                art_resp = await client.get(
-                    f"https://api.congress.gov/v3/daily-congressional-record/{vol}/{num}/articles",
-                    params={"format": "json", "limit": 100},
-                    headers={"X-Api-Key": congress_key},
-                )
-                art_resp.raise_for_status()
-                payload = art_resp.json()
-                batch = (
-                    payload.get("articles")
-                    or payload.get("dailyCongressionalRecordArticles")
-                    or []
-                )
-                return [row for row in batch if isinstance(row, dict)]
-            except (httpx.HTTPError, ValueError):
-                return []
-
-        batches = await asyncio.gather(*(_fetch_issue_articles(iss) for iss in issues[:10]))
-        return [row for batch in batches for row in batch]
-
-    recent_articles, _ = await cache.get_or_compute(
-        "records:congress_crec_recent",
-        "latest10",
-        RECORDS_TTL_SECONDS,
-        _load_recent_articles,
-        should_cache=bool,
-    )
-
-    items: list[dict[str, Any]] = []
-    topic_cf = topic.casefold().strip() if topic else ""
-    for art in recent_articles:
-        title = (art.get("title") or "").strip()
-        section = (art.get("section") or "Congressional Record").strip()
-        if not title or not _name_matches(speaker, title):
-            continue
-        if topic_cf and topic_cf not in title.casefold():
-            continue
-        url = (art.get("url") or "").strip()
-        # Convert API item URL to public congress.gov link when possible; otherwise skip API-key URL.
-        if url.startswith("https://api.congress.gov/"):
-            url = "https://www.congress.gov/congressional-record"
-        items.append(
-            {
-                "title": title,
-                "date": _normalize_date_str(art.get("issueDate")),
-                "venue_or_event": f"Congress.gov ({section})",
-                "url": url or "https://www.congress.gov/congressional-record",
-                "summary_snippet": f"Recent Daily Congressional Record entry ({section}).",
-                "source": "Congress.gov",
-            }
+    """Fast (<1s), keyless Google News RSS search for recent public speeches, floor remarks, and transcripts."""
+    topic_part = f' "{topic.strip()}"' if topic else ""
+    query = f'"{speaker}"{topic_part} (speech OR remarks OR "floor speech" OR address OR transcript OR essay)'
+    params = {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"}
+    try:
+        resp = await client.get(
+            "https://news.google.com/rss/search",
+            params=params,
+            headers={"User-Agent": "CivicBrief/2.3"},
+            timeout=6.0,
         )
-        if len(items) >= limit:
-            break
-    return items, None
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+    except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
+        return [], f"Google News RSS unavailable ({type(exc).__name__})"
+
+    prioritized: list[tuple[int, dict[str, Any]]] = []
+    for item in root.findall(".//item")[:40]:
+        raw_title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        if not raw_title or not link:
+            continue
+        source_el = item.find("source")
+        venue = (source_el.text or "").strip() if source_el is not None else "News / Official Press"
+        # Strip trailing " - Publisher" suffix from Google News titles when present.
+        title = raw_title
+        if venue and title.endswith(f" - {venue}"):
+            title = title[: -(len(venue) + 3)].strip()
+        if not _name_matches(speaker, title) and not _name_matches(speaker, raw_title):
+            continue
+        pub_raw = (item.findtext("pubDate") or "").strip()
+        date_str = "Unknown"
+        if pub_raw:
+            try:
+                date_str = parsedate_to_datetime(pub_raw).date().isoformat()
+            except Exception:
+                date_str = _normalize_date_str(pub_raw)
+        is_direct_speech = 0 if _RSS_SPEECH_KW_RE.search(title) else 1
+        prioritized.append(
+            (
+                is_direct_speech,
+                {
+                    "title": title,
+                    "date": date_str,
+                    "venue_or_event": venue or "Public Speech / Press",
+                    "url": link,
+                    "summary_snippet": f"{title} ({venue}, {date_str}).",
+                    "source": "Google News RSS",
+                },
+            )
+        )
+
+    prioritized.sort(key=lambda pair: (pair[0], pair[1]["date"]), reverse=False)
+    # Within same priority bucket, sort newest date first.
+    direct = sorted([p[1] for p in prioritized if p[0] == 0], key=lambda x: x["date"], reverse=True)
+    other = sorted([p[1] for p in prioritized if p[0] == 1], key=lambda x: x["date"], reverse=True)
+    return (direct + other)[:limit], None
 
 
 async def fetch_official_speeches(
@@ -1404,35 +1400,44 @@ async def fetch_official_speeches(
     topic: str | None = None,
     limit: int = 10,
 ) -> dict[str, Any]:
-    """Query official/public APIs (GovInfo CREC/CPD, Congress.gov, Federal Register, Internet Archive, Wikisource)."""
+    """Fast concurrent speech discovery across GovInfo CREC/CPD, Google News RSS, Internet Archive, Wikisource, and Federal Register."""
     clean_speaker = _clean_speaker_for_search(speaker)
     if not clean_speaker:
         return {"speeches": [], "sources_used": [], "errors": []}
 
-    cache_key = f"{clean_speaker.casefold()}|{(topic or '').casefold().strip()}|{limit}"
+    office_cf = (office or "").casefold()
+    check_fr = (not office_cf) or ("president" in office_cf)
+    cache_key = f"{clean_speaker.casefold()}|{(topic or '').casefold().strip()}|{limit}|{int(check_fr)}"
 
     async def _load() -> dict[str, Any]:
-        gov_res, cong_res, fr_res, ia_res, ws_res = await asyncio.gather(
+        tasks = [
             _fetch_govinfo_speeches(client, clean_speaker, topic, limit),
-            _fetch_congress_crec_speeches(client, cache, clean_speaker, topic, limit),
-            _fetch_federal_register_speeches(client, clean_speaker, topic, limit),
-            _fetch_internet_archive_speeches(client, clean_speaker, topic, limit),
-            _fetch_wikisource_speeches(client, clean_speaker, topic, limit),
-        )
+            _fetch_google_news_speeches(client, clean_speaker, topic, limit),
+            _fetch_internet_archive_speeches(client, clean_speaker, topic, min(limit, 6)),
+            _fetch_wikisource_speeches(client, clean_speaker, topic, min(limit, 4)),
+        ]
+        if check_fr:
+            tasks.append(_fetch_federal_register_speeches(client, clean_speaker, topic, min(limit, 4)))
+
+        results = await asyncio.gather(*tasks)
         speeches: list[dict[str, Any]] = []
         sources_used: list[str] = []
         errors: list[str] = []
         seen_urls: set[str] = set()
+        seen_titles: set[str] = set()
 
-        for items, err in (gov_res, cong_res, fr_res, ia_res, ws_res):
+        for items, err in results:
             if err:
                 errors.append(err)
             for item in items:
                 url = (item.get("url") or "").strip()
-                if url and url in seen_urls:
+                norm_title = " ".join((item.get("title") or "").casefold().split())
+                if (url and url in seen_urls) or (norm_title and norm_title in seen_titles):
                     continue
                 if url:
                     seen_urls.add(url)
+                if norm_title:
+                    seen_titles.add(norm_title)
                 src = item.pop("source", None)
                 if src and src not in sources_used:
                     sources_used.append(src)
@@ -1445,7 +1450,7 @@ async def fetch_official_speeches(
         }
 
     result, _ = await cache.get_or_compute(
-        "speech_api:v3",
+        "speech_api:v4",
         cache_key,
         RECORDS_TTL_SECONDS,
         _load,
