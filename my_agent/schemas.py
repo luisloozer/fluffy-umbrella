@@ -290,6 +290,10 @@ class SpeechSummary(BaseModel):
     title: str | None = None
     date: str | None = None
     overview: str
+    keyword_patterns: list[str] = Field(
+        default_factory=list,
+        description="Patterns in recurring keywords, phrases, and framing the speaker uses for specific issues.",
+    )
     current_event_views: list[str] = Field(
         default_factory=list,
         description="Highlighted viewpoints and statements on current events and active policy debates.",
@@ -345,6 +349,10 @@ class BroadSpeechSummary(BaseModel):
     speaker: str
     overview: str
     speeches_covered: list[SpeechCandidateItem] = Field(default_factory=list)
+    keyword_patterns: list[str] = Field(
+        default_factory=list,
+        description="Patterns in recurring keywords, phrases, and framing the politician uses across speeches for specific issues.",
+    )
     current_event_views: list[str] = Field(
         default_factory=list,
         description="Highlighted viewpoints and stances on current events and active public debates across the speeches.",
