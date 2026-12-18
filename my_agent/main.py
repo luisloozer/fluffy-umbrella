@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 if __package__:
     from .schemas import (
         BallotQuery,
+        BroadSpeechSummaryRequest,
         CivicAssistantRequest,
         ComparisonRequest,
         CurrentEventViewsQuery,
@@ -17,6 +18,7 @@ if __package__:
         FederalRegisterQuery,
         GovInfoQuery,
         ResearchQuery,
+        SpeechSearchRequest,
         SpeechSummarizeRequest,
         StateBillsQuery,
         TranslationRequest,
@@ -25,6 +27,7 @@ if __package__:
 else:
     from schemas import (
         BallotQuery,
+        BroadSpeechSummaryRequest,
         CivicAssistantRequest,
         ComparisonRequest,
         CurrentEventViewsQuery,
@@ -32,6 +35,7 @@ else:
         FederalRegisterQuery,
         GovInfoQuery,
         ResearchQuery,
+        SpeechSearchRequest,
         SpeechSummarizeRequest,
         StateBillsQuery,
         TranslationRequest,
@@ -85,6 +89,16 @@ async def current_event_views(q: CurrentEventViewsQuery, request: Request) -> di
 @app.post("/api/speech/summarize")
 async def summarize_speech(q: SpeechSummarizeRequest, request: Request) -> dict[str, Any]:
     return await _call(_service(request).summarize_speech(q))
+
+
+@app.post("/api/speech/discover")
+async def discover_speeches(q: SpeechSearchRequest, request: Request) -> dict[str, Any]:
+    return await _call(_service(request).find_speeches(q))
+
+
+@app.post("/api/speech/broad-summary")
+async def broad_speech_summary(q: BroadSpeechSummaryRequest, request: Request) -> dict[str, Any]:
+    return await _call(_service(request).broad_speech_summary(q))
 
 
 @app.post("/api/compare")
