@@ -33,7 +33,7 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_runtime(runtime_version: str = "2026-12-18-v8") -> tuple[AsyncLoopRunner, CivicService]:
+def get_runtime(runtime_version: str = "2026-12-18-v9") -> tuple[AsyncLoopRunner, CivicService]:
     runner = AsyncLoopRunner()
     service = CivicService()
     runner.run(service.startup())
@@ -196,15 +196,17 @@ with st.sidebar:
         if status["translate_configured"]
         else "❌ Missing translation credentials"
     )
-    backup_parts = []
+    summarizer_chain = []
     if status.get("groq_configured"):
-        backup_parts.append("Groq")
+        summarizer_chain.append("Groq (Primary)")
+    if status.get("gemini_configured"):
+        summarizer_chain.append(f"Gemini (`{status['model']}`)")
     if status.get("hf_configured"):
-        backup_parts.append("HF BART")
-    backup_parts.append("Local Extractive")
+        summarizer_chain.append("HF BART")
+    summarizer_chain.append("Local Extractive")
     st.markdown(
+        f"- Speech Summarizer: ✅ ({' → '.join(summarizer_chain)})\n"
         f"- Gemini AI (`{status['model']}`): {'✅' if status['gemini_configured'] else '❌ Missing `GOOGLE_API_KEY`'}\n"
-        f"- Backup Summarizer: ✅ ({', '.join(backup_parts)})\n"
         f"- Ballot Lookup: {'✅' if status['civic_api_configured'] else '❌ Missing `CIVIC_API_KEY`'}\n"
         f"- FEC / Congress / OpenStates: "
         f"{'✅' if (status['fec_configured'] or status['congress_configured'] or status['openstates_configured']) else '⚠️ Optional keys unset'}\n"
@@ -287,6 +289,11 @@ def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str,
                 ctx = item["verification_context"]
                 url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
                 st.markdown(f"  - Context: {ctx}{url}")
+
+    if summary.get("keyword_patterns"):
+        st.markdown("### Issue Keyword & Framing Patterns")
+        for kp in summary["keyword_patterns"]:
+            st.markdown(f"- {kp}")
 
     if summary.get("current_event_views"):
         st.markdown("### Highlighted Views on Current Events")
