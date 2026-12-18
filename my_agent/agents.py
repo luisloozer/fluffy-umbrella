@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import json
 import re
+import time
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -199,11 +200,11 @@ def _is_transient_error(exc: Exception) -> bool:
     )
 
 
-def _retry_delay_seconds(exc: Exception, default: float = 1.5) -> float:
+def _retry_delay_seconds(exc: Exception, default: float = 0.75) -> float:
     m = _RETRY_DELAY_RE.search(str(exc))
     if not m:
         return default
-    return max(0.5, min(float(m.group(1)), 5.0))
+    return max(0.25, min(float(m.group(1)), 1.5))
 
 
 class CivicAgentEngine:
@@ -214,13 +215,14 @@ class CivicAgentEngine:
         client: genai.Client,
         *,
         max_concurrency: int = 6,
-        timeout_seconds: float = 90.0,
+        timeout_seconds: float = 35.0,
     ) -> None:
         self._client = client
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._timeout = timeout_seconds
         self._resolved_search_model: str | None = None
         self._resolved_synth_model: str | None = None
+        self._model_cooldowns: dict[str, float] = {}
         self._tool_map: dict[str, Callable[..., Any]] = {fn.__name__: fn for fn in CIVIC_TOOLS}
         self._tool_declarations = [
             types.FunctionDeclaration.from_callable(client=self._client, callable=fn)
@@ -234,6 +236,15 @@ class CivicAgentEngine:
     @property
     def synth_model(self) -> str:
         return self._resolved_synth_model or get_secret("GEMINI_SYNTH_MODEL") or self.search_model
+
+    def has_healthy_model(self) -> bool:
+        """Return True if at least one Gemini model is not currently in cooldown."""
+        now = time.monotonic()
+        candidates = {self.search_model, *_FALLBACK_GEMINI_MODELS}
+        return any(self._model_cooldowns.get(m, 0.0) <= now for m in candidates)
+
+    def _mark_cooldown(self, model_name: str, seconds: float) -> None:
+        self._model_cooldowns[model_name] = time.monotonic() + seconds
 
     async def _discover_available_models(self) -> list[str]:
         """List active Gemini models supporting generateContent when a configured model returns 404."""
@@ -278,10 +289,15 @@ class CivicAgentEngine:
         config: types.GenerateContentConfig,
     ) -> Any:
         primary = self.search_model if role == "search" else self.synth_model
-        candidates: list[str] = [primary]
+        all_candidates: list[str] = [primary]
         for fb in _FALLBACK_GEMINI_MODELS:
-            if fb not in candidates:
-                candidates.append(fb)
+            if fb not in all_candidates:
+                all_candidates.append(fb)
+
+        now = time.monotonic()
+        healthy = [m for m in all_candidates if self._model_cooldowns.get(m, 0.0) <= now]
+        # Try up to 3 healthy models; if all are in cooldown, try primary once for fast failover.
+        candidates = healthy[:3] if healthy else [primary]
 
         async def _call(model_name: str) -> Any:
             async with self._semaphore:
@@ -301,6 +317,7 @@ class CivicAgentEngine:
             tried.add(model_name)
             try:
                 resp = await _call(model_name)
+                self._model_cooldowns.pop(model_name, None)
                 if role == "search":
                     self._resolved_search_model = model_name
                 else:
@@ -309,13 +326,15 @@ class CivicAgentEngine:
             except Exception as exc:
                 last_exc = exc
                 if _is_model_not_found_error(exc):
+                    self._mark_cooldown(model_name, 600.0)
                     saw_404 = True
                     continue
                 if _is_rate_limit_error(exc) or _is_transient_error(exc):
                     if idx == 0:
-                        await asyncio.sleep(_retry_delay_seconds(exc, 1.5))
+                        await asyncio.sleep(_retry_delay_seconds(exc, 0.75))
                         try:
                             resp = await _call(model_name)
+                            self._model_cooldowns.pop(model_name, None)
                             if role == "search":
                                 self._resolved_search_model = model_name
                             else:
@@ -323,22 +342,26 @@ class CivicAgentEngine:
                             return resp
                         except Exception as retry_exc:
                             last_exc = retry_exc
-                            if not (
-                                _is_rate_limit_error(retry_exc)
-                                or _is_transient_error(retry_exc)
-                                or _is_model_not_found_error(retry_exc)
-                            ):
-                                raise
+                            if _is_model_not_found_error(retry_exc):
+                                self._mark_cooldown(model_name, 600.0)
+                                saw_404 = True
+                                continue
+                            if _is_rate_limit_error(retry_exc) or _is_transient_error(retry_exc):
+                                self._mark_cooldown(model_name, 90.0)
+                                continue
+                            raise
+                    self._mark_cooldown(model_name, 90.0)
                     continue
                 raise
 
         if saw_404:
-            for model_name in await self._discover_available_models():
+            for model_name in (await self._discover_available_models())[:2]:
                 if model_name in tried:
                     continue
                 tried.add(model_name)
                 try:
                     resp = await _call(model_name)
+                    self._model_cooldowns.pop(model_name, None)
                     if role == "search":
                         self._resolved_search_model = model_name
                     else:
