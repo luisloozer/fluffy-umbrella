@@ -307,7 +307,9 @@ class CivicService:
                 try:
                     summary = await self.engine.summarize_speech_by_search(q)
                 except Exception as exc:
-                    raise ServiceError(502, "Speech summarization failed.") from exc
+                    raise ServiceError(
+                        502, f"Speech summarization failed ({_describe_exception(exc)})."
+                    ) from exc
                 return {
                     "summary": summary.model_dump(),
                     "char_count": 0,
@@ -329,7 +331,9 @@ class CivicService:
             try:
                 summary = await self.engine.summarize_speech(q, speech_text)
             except Exception as exc:
-                raise ServiceError(502, "Speech summarization failed.") from exc
+                raise ServiceError(
+                    502, f"Speech summarization failed ({_describe_exception(exc)})."
+                ) from exc
             return {
                 "summary": summary.model_dump(),
                 "char_count": len(speech_text),
@@ -407,10 +411,17 @@ class CivicService:
                     continue
 
             if not merged:
+                api_errs = [e for e in (api_res.get("errors") or []) if e]
                 if ai_err:
-                    raise ServiceError(502, f"Failed to discover speeches ({ai_err}).")
+                    extra = f"; {'; '.join(api_errs)}" if api_errs else ""
+                    raise ServiceError(502, f"Failed to discover speeches ({ai_err}{extra}).")
+                if self.engine is None and api_errs:
+                    raise ServiceError(502, f"Speech APIs unavailable ({'; '.join(api_errs)}).")
                 if self.engine is None:
-                    raise ServiceError(503, "Gemini API credentials not configured.")
+                    raise ServiceError(
+                        503,
+                        "No matching speeches in public archive APIs and Gemini API credentials are not configured.",
+                    )
 
             ordered = sort_speeches_newest_first(merged)[: q.limit]
             sources_used = list(api_res.get("sources_used", []))
@@ -420,12 +431,17 @@ class CivicService:
             notes_parts: list[str] = []
             if sources_used:
                 notes_parts.append(f"Sources: {', '.join(sources_used)}.")
+            elif not ordered:
+                checked = ", ".join(self._active_speech_api_names())
+                notes_parts.append(f"No verified speeches or essays matched across: {checked}.")
             if ai_res is not None and ai_res.notes:
                 notes_parts.append(ai_res.notes)
             if ai_err and ordered:
                 notes_parts.append(f"AI web search unavailable ({ai_err}); showing official/archive results.")
             elif self.engine is None and ordered:
                 notes_parts.append("Gemini API not configured; showing official/archive results.")
+            if api_res.get("errors") and not ordered:
+                notes_parts.append(f"API notices: {'; '.join(api_res['errors'])}.")
 
             sources: list[AttributedSource] = list(ai_res.sources) if ai_res is not None else []
             existing_src_urls = {s.url for s in sources}
