@@ -160,6 +160,80 @@ def sort_speeches_newest_first(speeches: list[SpeechCandidateItem]) -> list[Spee
     return sorted(speeches, key=_key, reverse=True)
 
 
+def _parse_speech_datetime(raw_date: str | None) -> datetime.datetime | None:
+    if not raw_date:
+        return None
+    text = raw_date.strip()
+    if not text or text.casefold() == "unknown":
+        return None
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        pass
+    m = _DATE_PARTS_RE.search(text)
+    if m and m.group(1) and m.group(2) and m.group(3):
+        try:
+            return datetime.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    return None
+
+
+def group_speeches_within_24h(speeches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group chronologically sorted speeches that fall within a 24-hour span into one category."""
+    groups: list[dict[str, Any]] = []
+    undated: list[dict[str, Any]] = []
+
+    for sp in speeches:
+        dt = _parse_speech_datetime(sp.get("date"))
+        if dt is None:
+            undated.append(sp)
+            continue
+        if groups:
+            last = groups[-1]
+            anchor: datetime.datetime = last["_anchor"]
+            if abs((anchor - dt).total_seconds()) <= 86400:
+                last["speeches"].append(sp)
+                last["_min_dt"] = min(last["_min_dt"], dt)
+                last["_max_dt"] = max(last["_max_dt"], dt)
+                continue
+        groups.append({"_anchor": dt, "_min_dt": dt, "_max_dt": dt, "speeches": [sp]})
+
+    formatted: list[dict[str, Any]] = []
+    for g in groups:
+        d_min = g["_min_dt"].date().isoformat()
+        d_max = g["_max_dt"].date().isoformat()
+        count = len(g["speeches"])
+        if count == 1:
+            label = f"{d_max} — {g['speeches'][0].get('title', 'Speech')}"
+            date_range = d_max
+        elif d_min == d_max:
+            label = f"{d_max} ({count} speeches within 24h)"
+            date_range = d_max
+        else:
+            label = f"{d_min} to {d_max} ({count} speeches within 24h)"
+            date_range = f"{d_min} to {d_max}"
+        formatted.append(
+            {
+                "label": label,
+                "date_range": date_range,
+                "is_grouped_24h": count > 1,
+                "speeches": g["speeches"],
+            }
+        )
+
+    if undated:
+        formatted.append(
+            {
+                "label": f"Undated / Approximate Dates ({len(undated)})",
+                "date_range": "Unknown",
+                "is_grouped_24h": len(undated) > 1,
+                "speeches": undated,
+            }
+        )
+    return formatted
+
+
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 _FALLBACK_GEMINI_MODELS = (
     "gemini-3.8-flash",
