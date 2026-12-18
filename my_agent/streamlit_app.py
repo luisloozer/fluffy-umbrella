@@ -34,7 +34,7 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_runtime(runtime_version: str = "2026-12-18-v12") -> tuple[AsyncLoopRunner, CivicService]:
+def get_runtime(runtime_version: str = "2026-12-18-v13") -> tuple[AsyncLoopRunner, CivicService]:
     runner = AsyncLoopRunner()
     service = CivicService()
     runner.run(service.startup())
@@ -292,13 +292,8 @@ def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str,
                 url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
                 st.markdown(f"  - Context: {ctx}{url}")
 
-    if summary.get("keyword_patterns"):
-        st.markdown("### Issue Keyword & Framing Patterns")
-        for kp in summary["keyword_patterns"]:
-            st.markdown(f"- {kp}")
-
     if summary.get("current_event_views"):
-        st.markdown("### Highlighted Views on Current Events")
+        st.markdown("### Estimated Views on Current Events")
         for view in summary["current_event_views"]:
             st.markdown(f"- {view}")
 
