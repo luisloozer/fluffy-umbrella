@@ -290,6 +290,10 @@ class SpeechSummary(BaseModel):
     title: str | None = None
     date: str | None = None
     overview: str
+    current_event_views: list[str] = Field(
+        default_factory=list,
+        description="Highlighted viewpoints and statements on current events and active policy debates.",
+    )
     main_themes: list[str] = Field(default_factory=list)
     policy_proposals: list[str] = Field(default_factory=list)
     claims_and_quotes: list[SpeechClaim] = Field(default_factory=list)
@@ -341,6 +345,10 @@ class BroadSpeechSummary(BaseModel):
     speaker: str
     overview: str
     speeches_covered: list[SpeechCandidateItem] = Field(default_factory=list)
+    current_event_views: list[str] = Field(
+        default_factory=list,
+        description="Highlighted viewpoints and stances on current events and active public debates across the speeches.",
+    )
     main_themes: list[str] = Field(default_factory=list)
     policy_proposals: list[str] = Field(default_factory=list)
     evolution_or_consistency: list[str] = Field(default_factory=list)
