@@ -11,7 +11,7 @@ from typing import Any, TypeVar
 import httpx
 
 if __package__:
-    from .agents import CivicAgentEngine, create_genai_client
+    from .agents import CivicAgentEngine, create_genai_client, sort_speeches_newest_first
     from .cache import CacheStore
     from .config import get_secret, sync_streamlit_secrets
     from .congress_tools import get_bill_info, get_bill_text
@@ -23,11 +23,13 @@ if __package__:
         fetch_ballot,
         fetch_civic_elections,
         fetch_official_records,
+        fetch_official_speeches,
         fetch_speech_text,
         fetch_state_candidates,
         fetch_state_cities,
     )
     from .schemas import (
+        AttributedSource,
         BallotQuery,
         BroadSpeechSummaryRequest,
         CandidateQuery,
@@ -38,6 +40,7 @@ if __package__:
         FederalRegisterQuery,
         GovInfoQuery,
         SpeechCandidateItem,
+        SpeechListResult,
         SpeechSearchRequest,
         SpeechSummarizeRequest,
         StateBillsQuery,
@@ -45,7 +48,7 @@ if __package__:
     )
     from .translater_tools import translate_text as free_translate_text
 else:
-    from agents import CivicAgentEngine, create_genai_client
+    from agents import CivicAgentEngine, create_genai_client, sort_speeches_newest_first
     from cache import CacheStore
     from config import get_secret, sync_streamlit_secrets
     from congress_tools import get_bill_info, get_bill_text
@@ -57,11 +60,13 @@ else:
         fetch_ballot,
         fetch_civic_elections,
         fetch_official_records,
+        fetch_official_speeches,
         fetch_speech_text,
         fetch_state_candidates,
         fetch_state_cities,
     )
     from schemas import (
+        AttributedSource,
         BallotQuery,
         BroadSpeechSummaryRequest,
         CandidateQuery,
@@ -72,6 +77,7 @@ else:
         FederalRegisterQuery,
         GovInfoQuery,
         SpeechCandidateItem,
+        SpeechListResult,
         SpeechSearchRequest,
         SpeechSummarizeRequest,
         StateBillsQuery,
@@ -83,6 +89,25 @@ T = TypeVar("T")
 
 BASE_DIR = Path(__file__).resolve().parent
 TRANSLATE_TTL = 24 * 3600
+
+
+def _describe_exception(exc: Exception) -> str:
+    """Return a concise, secret-safe reason string for upstream failures."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "request timed out"
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if code == 429:
+        return "Gemini API quota or rate limit exceeded (HTTP 429)"
+    if code in (401, 403):
+        return f"Gemini API authentication/permission failed (HTTP {code})"
+    if code == 404:
+        return "configured Gemini model was not found (HTTP 404)"
+    if code == 400:
+        return "Gemini API rejected the request (HTTP 400)"
+    if isinstance(code, int) and code >= 500:
+        return f"Gemini service temporarily unavailable (HTTP {code})"
+    msg = " ".join(str(exc).split())
+    return f"{type(exc).__name__}: {msg[:160]}" if msg else type(exc).__name__
 
 
 class ServiceError(Exception):
@@ -315,33 +340,198 @@ class CivicService:
         return {**data, "cached": cached}
 
     async def find_speeches(self, q: SpeechSearchRequest) -> dict[str, Any]:
-        """Discover public speeches by a politician, sorted chronologically (most recent first)."""
-        if self.engine is None:
-            raise ServiceError(503, "Gemini API credentials not configured.")
+        """Discover public speeches by a politician across official/public APIs and Gemini Search."""
         cache_key = q.model_dump_json()
 
-        async def _compute() -> dict[str, Any]:
-            assert self.engine is not None
+        async def _run_official_api_search() -> dict[str, Any]:
+            if self.http is None:
+                return {"speeches": [], "sources_used": [], "errors": []}
             try:
-                result = await self.engine.discover_speeches(
+                return await fetch_official_speeches(
+                    self.http,
+                    self.cache,
                     q.speaker,
                     state=q.state,
                     office=q.office,
                     topic=q.topic,
                     limit=q.limit,
                 )
+            except Exception:
+                return {"speeches": [], "sources_used": [], "errors": []}
+
+        async def _run_ai_search() -> tuple[SpeechListResult | None, str | None]:
+            if self.engine is None:
+                return None, None
+            try:
+                res = await self.engine.discover_speeches(
+                    q.speaker,
+                    state=q.state,
+                    office=q.office,
+                    topic=q.topic,
+                    limit=q.limit,
+                )
+                return res, None
             except Exception as exc:
-                raise ServiceError(502, "Failed to discover speeches.") from exc
+                return None, _describe_exception(exc)
+
+        async def _compute() -> dict[str, Any]:
+            api_res, (ai_res, ai_err) = await asyncio.gather(
+                _run_official_api_search(),
+                _run_ai_search(),
+            )
+
+            merged: list[SpeechCandidateItem] = []
+            seen_urls: set[str] = set()
+            seen_keys: set[tuple[str, str]] = set()
+
+            def _add_item(item: SpeechCandidateItem) -> None:
+                norm_url = item.url.strip().rstrip("/").casefold()
+                norm_key = (" ".join(item.title.casefold().split()), (item.date or "").strip())
+                if norm_url and norm_url in seen_urls:
+                    return
+                if norm_key in seen_keys:
+                    return
+                if norm_url:
+                    seen_urls.add(norm_url)
+                seen_keys.add(norm_key)
+                merged.append(item)
+
+            if ai_res is not None:
+                for sp in ai_res.speeches:
+                    _add_item(sp)
+
+            for raw_item in api_res.get("speeches", []):
+                try:
+                    _add_item(SpeechCandidateItem(**raw_item))
+                except Exception:
+                    continue
+
+            if not merged:
+                if ai_err:
+                    raise ServiceError(502, f"Failed to discover speeches ({ai_err}).")
+                if self.engine is None:
+                    raise ServiceError(503, "Gemini API credentials not configured.")
+
+            ordered = sort_speeches_newest_first(merged)[: q.limit]
+            sources_used = list(api_res.get("sources_used", []))
+            if ai_res is not None and "Google Search" not in sources_used:
+                sources_used.insert(0, "Google Search")
+
+            notes_parts: list[str] = []
+            if sources_used:
+                notes_parts.append(f"Sources: {', '.join(sources_used)}.")
+            if ai_res is not None and ai_res.notes:
+                notes_parts.append(ai_res.notes)
+            if ai_err and ordered:
+                notes_parts.append(f"AI web search unavailable ({ai_err}); showing official/archive results.")
+            elif self.engine is None and ordered:
+                notes_parts.append("Gemini API not configured; showing official/archive results.")
+
+            sources: list[AttributedSource] = list(ai_res.sources) if ai_res is not None else []
+            existing_src_urls = {s.url for s in sources}
+            for sp in ordered:
+                if sp.url and sp.url not in existing_src_urls:
+                    existing_src_urls.add(sp.url)
+                    sources.append(
+                        AttributedSource(
+                            title=sp.title,
+                            url=sp.url,
+                            date=sp.date if sp.date != "Unknown" else None,
+                            source_type="speech_or_statement",
+                        )
+                    )
+
+            result = SpeechListResult(
+                speaker=(ai_res.speaker if ai_res and ai_res.speaker else q.speaker),
+                speeches=ordered,
+                notes=" ".join(notes_parts).strip() or None,
+                sources=sources,
+            )
             return result.model_dump()
 
         data, cached = await self.cache.get_or_compute(
-            "speech_list:v1",
+            "speech_list:v2",
             cache_key,
             self.default_ttl,
             _compute,
             should_cache=lambda v: bool(v.get("speeches")),
         )
         return {**data, "cached": cached}
+
+    async def filter_candidates_with_speeches(
+        self,
+        candidates: list[dict[str, Any]],
+        *,
+        max_check: int = 40,
+    ) -> dict[str, Any]:
+        """Probe speech APIs for candidates and return only those with available speech data."""
+        http = self._require_http()
+        if not candidates:
+            return {
+                "candidates": [],
+                "checked_count": 0,
+                "total_count": 0,
+                "hidden_count": 0,
+                "insufficient_data": True,
+                "active_speech_apis": self._active_speech_api_names(),
+            }
+
+        # Prioritize current federal officials & top candidates so API checks cover key figures first.
+        def _priority(cand: dict[str, Any]) -> tuple[int, str]:
+            src = (cand.get("source") or "").casefold()
+            rank = 0 if "congress" in src else (1 if "fec" in src else 2)
+            return (rank, (cand.get("name") or "").casefold())
+
+        ordered = sorted(candidates, key=_priority)
+        to_check = ordered[:max_check]
+        sem = asyncio.Semaphore(8)
+
+        async def _probe(cand: dict[str, Any]) -> dict[str, Any] | None:
+            name = (cand.get("name") or "").strip()
+            if not name:
+                return None
+            rq = cand.get("research_query") or {}
+            async with sem:
+                try:
+                    res = await fetch_official_speeches(
+                        http,
+                        self.cache,
+                        name,
+                        state=rq.get("state"),
+                        office=cand.get("office"),
+                        limit=5,
+                    )
+                except Exception:
+                    return None
+            speeches = res.get("speeches") or []
+            if not speeches:
+                return None
+            return {
+                **cand,
+                "speech_count": len(speeches),
+                "speech_sources": res.get("sources_used") or [],
+            }
+
+        probed = await asyncio.gather(*(_probe(c) for c in to_check))
+        available = [p for p in probed if p is not None]
+        available.sort(key=lambda c: (-(c.get("speech_count") or 0), c["name"].casefold()))
+
+        return {
+            "candidates": available,
+            "checked_count": len(to_check),
+            "total_count": len(candidates),
+            "hidden_count": len(candidates) - len(available),
+            "insufficient_data": len(available) < 3,
+            "active_speech_apis": self._active_speech_api_names(),
+        }
+
+    def _active_speech_api_names(self) -> list[str]:
+        names = ["Internet Archive", "Federal Register", "Wikisource"]
+        if get_secret("GOVINFO_API_KEY"):
+            names.insert(0, "GovInfo (CREC/CPD)")
+        if get_secret("CONGRESS_API_KEY"):
+            names.insert(1 if get_secret("GOVINFO_API_KEY") else 0, "Congress.gov (CREC)")
+        return names
 
     async def broad_speech_summary(
         self,
