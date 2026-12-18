@@ -375,7 +375,7 @@ def _render_politician_speech_panel(key_ns: str, active_lang: str) -> None:
         if st.button("Summarize Selected Speech", type="primary", key=f"one_btn_{key_ns}"):
             try:
                 req = SpeechSummarizeRequest(
-                    speech_url=chosen["url"],
+                    speech_url=(chosen.get("url") or "").strip() or None,
                     speaker=speaker,
                     title=chosen.get("title"),
                     date=chosen.get("date"),
@@ -949,16 +949,18 @@ with tab_records:
                 leg_name = st.text_input("Optional Legislator Name Filter", placeholder="Leave blank for bill search")
                 submitted = st.form_submit_button("Search State Records", type="primary")
             if submitted:
-                if leg_name.strip() or not st_query.strip():
-                    res = run_async(service.lookup_state_legislators(st_code, leg_name.strip()))
-                    st.json(res)
-                else:
-                    res = run_async(
-                        service.search_state_legislation(
-                            StateBillsQuery(state=st_code, query=st_query.strip(), limit=10)
+                try:
+                    if leg_name.strip() or not st_query.strip():
+                        res = run_async(service.lookup_state_legislators(st_code, leg_name.strip()))
+                    else:
+                        res = run_async(
+                            service.search_state_legislation(
+                                StateBillsQuery(state=st_code, query=st_query.strip(), limit=10)
+                            )
                         )
-                    )
                     st.json(res)
+                except (ValidationError, ServiceError) as exc:
+                    st.warning(getattr(exc, "detail", None) or exc.errors()[0]["msg"])
 
         elif lookup_type == "Federal Regulations & Executive Orders (Federal Register)":
             with st.form("fr_form"):
@@ -968,12 +970,15 @@ with tab_records:
                 fr_limit = fr3.number_input("Limit", min_value=1, max_value=20, value=5)
                 submitted = st.form_submit_button("Search Federal Register", type="primary")
             if submitted and fr_term.strip():
-                res = run_async(
-                    service.search_regulations(
-                        FederalRegisterQuery(term=fr_term.strip(), document_type=fr_type, limit=int(fr_limit))
+                try:
+                    res = run_async(
+                        service.search_regulations(
+                            FederalRegisterQuery(term=fr_term.strip(), document_type=fr_type, limit=int(fr_limit))
+                        )
                     )
-                )
-                st.json(res)
+                    st.json(res)
+                except (ValidationError, ServiceError) as exc:
+                    st.warning(getattr(exc, "detail", None) or exc.errors()[0]["msg"])
 
         elif lookup_type == "Recent Official Documents (GovInfo)":
             with st.form("govinfo_form"):
