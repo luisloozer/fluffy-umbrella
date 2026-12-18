@@ -1140,7 +1140,7 @@ async def _fetch_internet_archive_speeches(
     """Search Internet Archive for public political speeches, C-SPAN clips, and transcripts (no key needed)."""
     q_parts = [
         f'(creator:("{speaker}") OR title:("{speaker}") OR subject:("{speaker}"))',
-        "(collection:cspan OR (mediatype:texts AND (speech OR remarks OR address OR transcript)) OR title:(speech OR remarks OR address OR keynote))",
+        "(collection:cspan OR (mediatype:texts AND (speech OR remarks OR address OR essay OR transcript)) OR title:(speech OR remarks OR address OR essay OR keynote))",
         "mediatype:(texts OR audio OR movies)",
     ]
     if topic:
@@ -1247,7 +1247,7 @@ async def _fetch_federal_register_speeches(
 
 
 _SPEECH_TITLE_KW_RE = re.compile(
-    r"\b(speech|remarks|address|keynote|inaugural|state of the union|statement|floor)\b",
+    r"\b(speech|remarks|address|essay|keynote|inaugural|state of the union|statement|floor)\b",
     re.IGNORECASE,
 )
 
