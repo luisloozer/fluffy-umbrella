@@ -446,6 +446,7 @@ class CivicService:
             "gemini_configured": self.engine is not None,
             "groq_configured": bool(get_secret("GROQ_API_KEY")),
             "hf_configured": bool(get_secret("HF_TOKEN")),
+            "digital_democracy_configured": bool(get_secret("DIGITAL_DEMOCRACY_API_KEY")),
             "civic_api_configured": bool(get_secret("CIVIC_API_KEY")),
             "fec_configured": bool(get_secret("FEC_API_KEY")),
             "congress_configured": bool(get_secret("CONGRESS_API_KEY")),
@@ -674,7 +675,11 @@ class CivicService:
         hf_paragraph: str | None = None,
     ) -> BroadSpeechSummary:
         ordered = sort_speeches_newest_first(speeches)
-        combined_text = "\n".join(t.get("excerpt") or "" for t in transcripts if t.get("excerpt"))
+        combined_text = "\n".join(
+            (t.get("full_text") or t.get("excerpt") or "")
+            for t in transcripts
+            if (t.get("full_text") or t.get("excerpt"))
+        )
         if len(combined_text.strip()) < 100:
             combined_text = ". ".join(
                 f"{s.title}. {s.summary_snippet or ''}" for s in ordered if s.title or s.summary_snippet
@@ -683,7 +688,9 @@ class CivicService:
         overview = hf_paragraph or _compose_views_paragraph(
             q.speaker, sentences, [s.title for s in ordered if s.title]
         )
-        url_by_excerpt = [(t.get("excerpt") or "", t.get("url")) for t in transcripts]
+        url_by_excerpt = [
+            (t.get("full_text") or t.get("excerpt") or "", t.get("url")) for t in transcripts
+        ]
 
         def _find_url(sent: str) -> str | None:
             for ex, u in url_by_excerpt:
@@ -803,13 +810,15 @@ class CivicService:
         async def _compute() -> dict[str, Any]:
             gemini_err: str | None = None
             groq_prompt = (
-                f"Summarize this speech/essay by {q.speaker or 'the speaker'} "
-                f"(title: {q.title or 'Speech'}, date: {q.date or 'Unknown'}). "
-                "Write `overview` as a cohesive 4-6 sentence paragraph directly explaining their views and arguments. "
-                "Focus heavily on `keyword_patterns`: identify patterns in recurring keywords, phrases, and framing "
-                "the speaker uses regarding specific issues (e.g., 'Issue — recurring words/phrases and framing'). "
-                "Extract `claims_and_quotes` (main claims & quotes) and `current_event_views`.\n\n"
-                f"{speech_text[:24000]}"
+                f"Read the ENTIRE speech or essay text below by {q.speaker or 'the speaker'} "
+                f"(title: {q.title or 'Speech'}, date: {q.date or 'Unknown'}) from beginning to end.\n"
+                "1. Write `overview` as a cohesive 4-6 sentence prose paragraph directly stating their "
+                "actual views, policy positions, reasoning, and conclusions from the full text. "
+                "DO NOT just repeat the title or write generic meta-commentary.\n"
+                "2. Focus heavily on `keyword_patterns`: identify patterns in recurring keywords, phrases, "
+                "and framing the speaker uses regarding specific issues.\n"
+                "3. Extract `claims_and_quotes` (main claims & verbatim quotes) and `current_event_views`.\n\n"
+                f"--- FULL SPEECH / ESSAY TEXT ---\n{speech_text[:40000]}"
             )
 
             # Default to Groq first for fast summarization when GROQ_API_KEY is configured (unless claim verification needs Gemini Search).
@@ -868,7 +877,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech:v3",
+            "speech:v4",
             cache_key,
             self.default_ttl,
             _compute,
@@ -1113,7 +1122,9 @@ class CivicService:
         }
 
     def _active_speech_api_names(self) -> list[str]:
-        names = ["Google News RSS", "Internet Archive", "Wikisource", "Federal Register"]
+        names = ["Internet Archive", "Wikisource", "Google News RSS", "Federal Register"]
+        if get_secret("DIGITAL_DEMOCRACY_API_KEY"):
+            names.insert(0, "Digital Democracy")
         if get_secret("GOVINFO_API_KEY"):
             names.insert(0, "GovInfo (CREC/CPD)")
         if self.engine is not None:
@@ -1125,7 +1136,7 @@ class CivicService:
         q: BroadSpeechSummaryRequest,
         speeches: list[SpeechCandidateItem] | None = None,
     ) -> dict[str, Any]:
-        """Generate a Broad Summary covering all discovered speeches for a politician."""
+        """Generate a Broad Summary reading full speech/essay texts for a politician."""
         http = self._require_http()
 
         if speeches is None:
@@ -1145,35 +1156,57 @@ class CivicService:
 
         cache_key = f"{q.model_dump_json()}|{','.join(s.url for s in speeches)}"
 
+        def _fulltext_priority(item: SpeechCandidateItem) -> int:
+            if item.full_text and len(item.full_text) >= 100:
+                return 0
+            u = (item.url or "").casefold()
+            if not u or "news.google.com/rss/articles/" in u:
+                return 4
+            if "govinfo.gov/" in u or "wikisource.org/" in u:
+                return 1
+            if "archive.org/details/" in u or ".gov/" in u:
+                return 2
+            return 3
+
         async def _fetch_one(item: SpeechCandidateItem) -> dict[str, str] | None:
+            if item.full_text and len(item.full_text.strip()) >= 80:
+                return {
+                    "title": item.title,
+                    "date": item.date,
+                    "url": item.url,
+                    "full_text": item.full_text[:18000],
+                }
             url = (item.url or "").strip()
-            if not url:
-                return None
-            # Skip slow JS/video landing pages that do not expose clean direct transcript HTML.
-            low = url.casefold()
-            if "news.google.com/rss/articles/" in low or "archive.org/details/" in low:
+            if not url or "news.google.com/rss/articles/" in url.casefold():
                 return None
             try:
-                txt = await asyncio.wait_for(fetch_speech_text(http, url), timeout=4.5)
-                return {"title": item.title, "date": item.date, "url": url, "excerpt": txt[:4500]}
+                txt = await asyncio.wait_for(fetch_speech_text(http, url), timeout=8.0)
+                return {"title": item.title, "date": item.date, "url": url, "full_text": txt[:18000]}
             except Exception:
                 return None
 
         async def _compute() -> dict[str, Any]:
-            fetched = await asyncio.gather(*(_fetch_one(s) for s in speeches[:3]))
+            prioritized = sorted(speeches, key=_fulltext_priority)
+            fetched = await asyncio.gather(*(_fetch_one(s) for s in prioritized[:4]))
             transcripts = [f for f in fetched if f is not None]
             gemini_err: str | None = None
             ordered = sort_speeches_newest_first(speeches)
+            speech_meta = [
+                {k: v for k, v in s.model_dump().items() if k != "full_text"}
+                for s in ordered
+            ]
             groq_prompt = (
-                f"Create a BroadSpeechSummary for {q.speaker} across these speeches and essays.\n"
-                "1. Write `overview` as a full, cohesive 1-2 paragraph prose summary directly stating "
-                f"{q.speaker}'s actual views, policy positions, and arguments on current events.\n"
+                f"Read the ENTIRE text of every speech and essay provided below for {q.speaker} from beginning to end.\n"
+                "1. Write `overview` as a substantive, detailed 1-2 paragraph prose summary directly explaining "
+                f"{q.speaker}'s actual views, policy stances, reasoning, and arguments on current events from the text. "
+                "NEVER simply list speech titles, dates, or say 'Found N speeches'.\n"
                 "2. Focus heavily on `keyword_patterns`: identify clear patterns in recurring keywords, "
                 f"phrases, and rhetorical framing {q.speaker} uses regarding specific issues "
                 "(format each bullet as 'Issue — recurring keywords/phrases and how they frame it').\n"
-                "3. Populate `claims_and_quotes` with main claims and `current_event_views` with dated positions.\n"
-                f"Speeches: {json.dumps([s.model_dump() for s in ordered], ensure_ascii=False)}\n"
-                f"Transcript excerpts: {json.dumps(transcripts, ensure_ascii=False)[:18000]}"
+                "3. Populate `claims_and_quotes` with main claims and verbatim quotes from the text, and "
+                "`current_event_views` with dated positions.\n"
+                f"Speech records: {json.dumps(speech_meta, ensure_ascii=False)}\n"
+                f"Full speech/essay texts: {json.dumps(transcripts, ensure_ascii=False)[:40000]}"
             )
 
             # Default to Groq first for fast summarization when GROQ_API_KEY is configured (unless claim verification needs Gemini Search).
@@ -1232,7 +1265,9 @@ class CivicService:
                     }
 
             # Backup: Hugging Face BART if HF_TOKEN is set and transcripts exist, else local extractive paragraph
-            combined_for_hf = "\n".join(t.get("excerpt") or "" for t in transcripts)
+            combined_for_hf = "\n".join(
+                t.get("full_text") or t.get("excerpt") or "" for t in transcripts
+            )
             hf_para = await self._hf_summarize_text(combined_for_hf) if combined_for_hf else None
             note = (
                 f"Generated via {'Hugging Face BART' if hf_para else 'extractive transcript summarizer'} "
@@ -1251,7 +1286,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech_broad:v4",
+            "speech_broad:v5",
             cache_key,
             self.default_ttl,
             _compute,
