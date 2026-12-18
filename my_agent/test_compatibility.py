@@ -358,6 +358,94 @@ class MergedCompatibilityTests(unittest.TestCase):
                 asyncio.run(_run_both_fail())
             self.assertIn("timed out", ctx.exception.detail)
 
+    def test_filter_candidates_with_speeches_hides_missing_and_flags_insufficient(self) -> None:
+        import asyncio
+
+        candidates = [
+            {
+                "name": "Senator Alpha",
+                "office": "U.S. Senator (CA)",
+                "source": "Congress.gov",
+                "research_query": {"name": "Senator Alpha", "state": "CA", "cycle": 2026, "office": "U.S. Senator"},
+            },
+            {
+                "name": "Local Candidate Beta",
+                "office": "State Assembly",
+                "source": "Open States",
+                "research_query": {"name": "Local Candidate Beta", "state": "CA", "cycle": 2026, "office": "State Assembly"},
+            },
+        ]
+
+        async def _fake_fetch(_http, _cache, speaker: str, **_kwargs):
+            if speaker == "Senator Alpha":
+                return {
+                    "speeches": [{"title": "Floor Remarks", "date": "2026-06-01", "url": "https://example.com/1"}],
+                    "sources_used": ["GovInfo"],
+                    "errors": [],
+                }
+            return {"speeches": [], "sources_used": [], "errors": []}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = CivicService(db_path=Path(tmpdir) / "test.db")
+
+            async def _run() -> dict:
+                await svc.startup()
+                try:
+                    with patch("service.fetch_official_speeches", side_effect=_fake_fetch):
+                        return await svc.filter_candidates_with_speeches(candidates)
+                finally:
+                    await svc.shutdown()
+
+            res = asyncio.run(_run())
+            self.assertEqual([c["name"] for c in res["candidates"]], ["Senator Alpha"])
+            self.assertEqual(res["hidden_count"], 1)
+            self.assertTrue(res["insufficient_data"])
+            self.assertEqual(res["candidates"][0]["speech_count"], 1)
+
+    def test_congress_candidates_kept_with_google_search_and_current_event_views(self) -> None:
+        import asyncio
+
+        broad = BroadSpeechSummary(
+            speaker="Rep. Gamma",
+            overview="Focus on energy and housing.",
+            current_event_views=["Supports grid modernization (2026-05-01)."],
+        )
+        self.assertEqual(broad.current_event_views, ["Supports grid modernization (2026-05-01)."])
+
+        candidates = [
+            {
+                "name": "Rep. Gamma",
+                "office": "U.S. Representative (CA-12)",
+                "source": "Congress.gov",
+                "research_query": {"name": "Rep. Gamma", "state": "CA", "cycle": 2026, "office": "U.S. Representative"},
+            },
+            {
+                "name": "Local Candidate Beta",
+                "office": "State Assembly",
+                "source": "Open States",
+                "research_query": {"name": "Local Candidate Beta", "state": "CA", "cycle": 2026, "office": "State Assembly"},
+            },
+        ]
+
+        async def _empty_fetch(_http, _cache, _speaker: str, **_kwargs):
+            return {"speeches": [], "sources_used": [], "errors": []}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = CivicService(db_path=Path(tmpdir) / "test.db")
+
+            async def _run() -> dict:
+                await svc.startup()
+                svc.engine = CivicAgentEngine(_FakeGenAIClient([]))  # type: ignore[arg-type]
+                try:
+                    with patch("service.fetch_official_speeches", side_effect=_empty_fetch):
+                        return await svc.filter_candidates_with_speeches(candidates)
+                finally:
+                    await svc.shutdown()
+
+            res = asyncio.run(_run())
+            self.assertEqual([c["name"] for c in res["candidates"]], ["Rep. Gamma"])
+            self.assertIn("Google Search (Transcripts)", res["candidates"][0]["speech_sources"])
+
 
 if __name__ == "__main__":
     unittest.main()
