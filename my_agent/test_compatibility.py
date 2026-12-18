@@ -523,6 +523,67 @@ class MergedCompatibilityTests(unittest.TestCase):
         # Primary 3.8-flash tried twice (initial + backoff retry), then fell back to 3.5-flash in a single synth phase.
         self.assertEqual(fake_models.calls, ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.5-flash"])
 
+    def test_503_failover_and_extractive_paragraph_fallback(self) -> None:
+        import asyncio
+
+        class _UnavailableError(Exception):
+            status_code = 503
+
+        class _TransientModels:
+            def __init__(self, fail_all: bool = False) -> None:
+                self.calls: list[str] = []
+                self.fail_all = fail_all
+
+            async def generate_content(self, **kwargs):
+                model = kwargs["model"]
+                self.calls.append(model)
+                if self.fail_all or model == "gemini-3.8-flash":
+                    raise _UnavailableError("503 UNAVAILABLE")
+                return SimpleNamespace(
+                    parsed=SpeechListResult(
+                        speaker="Jane Doe",
+                        speeches=[SpeechCandidateItem(title="Health Speech", date="2026-10-01", url="https://example.com/h")],
+                    ),
+                    text="notes",
+                    candidates=[],
+                )
+
+        # 1) Engine fails over past 503 on 3.8-flash to 3.5-flash
+        engine = CivicAgentEngine(SimpleNamespace(vertexai=False, aio=SimpleNamespace(models=_TransientModels())))  # type: ignore[arg-type]
+        found = asyncio.run(engine.discover_speeches("Jane Doe"))
+        self.assertEqual(len(found.speeches), 1)
+        self.assertEqual(engine.search_model, "gemini-3.5-flash")
+
+        # 2) Service falls back to extractive paragraph containing views when all Gemini models return 503
+        transcript = (
+            "We must lower prescription drug costs and protect Medicare for working families. "
+            "Small businesses need affordable clean energy tax credits to create local jobs. "
+            "Congress should pass bipartisan infrastructure funding without raising middle-class taxes."
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = CivicService(db_path=Path(tmpdir) / "test.db")
+
+            async def _run_extractive() -> dict:
+                await svc.startup()
+                svc.engine = CivicAgentEngine(SimpleNamespace(vertexai=False, aio=SimpleNamespace(models=_TransientModels(fail_all=True))))  # type: ignore[arg-type]
+                try:
+                    with (
+                        patch("service.fetch_speech_text", return_value=transcript),
+                        patch.dict(os.environ, {"GROQ_API_KEY": "", "HF_TOKEN": ""}, clear=False),
+                    ):
+                        return await svc.broad_speech_summary(
+                            BroadSpeechSummaryRequest(speaker="Jane Doe"),
+                            speeches=[SpeechCandidateItem(title="Health & Jobs", date="2026-10-01", url="https://example.com/h")],
+                        )
+                finally:
+                    await svc.shutdown()
+
+            res = asyncio.run(_run_extractive())
+            self.assertEqual(res.get("backup_provider"), "extractive")
+            self.assertIn("Jane Doe", res["summary"]["overview"])
+            self.assertIn("Medicare", res["summary"]["overview"])
+            self.assertTrue(res["summary"]["claims_and_quotes"])
+
 
 if __name__ == "__main__":
     unittest.main()
