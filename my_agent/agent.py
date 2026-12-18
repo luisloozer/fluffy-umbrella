@@ -76,7 +76,6 @@ CIVIC_TOOLS = [
     get_state_bill,
     find_state_legislators,
     get_translation_glossary,
-    list_translation_languages,
 ]
 
 # Optional ADK root_agent export so `adk web` / `adk run` also work alongside Streamlit/FastAPI.
