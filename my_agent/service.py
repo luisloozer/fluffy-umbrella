@@ -24,6 +24,7 @@ if __package__:
         fetch_civic_elections,
         fetch_official_records,
         fetch_speech_text,
+        fetch_state_candidates,
         fetch_state_cities,
     )
     from .schemas import (
@@ -42,7 +43,7 @@ if __package__:
         StateBillsQuery,
         TranslationRequest,
     )
-    from .translator_tools import translate_text as free_translate_text
+    from .translater_tools import translate_text as free_translate_text
 else:
     from agents import CivicAgentEngine, create_genai_client
     from cache import CacheStore
@@ -57,6 +58,7 @@ else:
         fetch_civic_elections,
         fetch_official_records,
         fetch_speech_text,
+        fetch_state_candidates,
         fetch_state_cities,
     )
     from schemas import (
@@ -75,7 +77,7 @@ else:
         StateBillsQuery,
         TranslationRequest,
     )
-    from translator_tools import translate_text as free_translate_text
+    from translater_tools import translate_text as free_translate_text
 
 T = TypeVar("T")
 
@@ -459,6 +461,57 @@ class CivicService:
 
     async def list_state_cities(self, state: str) -> list[str]:
         return await fetch_state_cities(self._require_http(), self.cache, state)
+
+    async def list_state_candidates(self, state: str) -> dict[str, Any]:
+        """List candidates & officials in a state from FEC/Congress/OpenStates (or grounded search fallback)."""
+        st = state.strip().upper()
+        http = self._require_http()
+        res = await fetch_state_candidates(http, self.cache, st)
+        if res.get("candidates") or self.engine is None:
+            return {**res, "cached": False}
+
+        async def _load_fallback() -> dict[str, Any]:
+            assert self.engine is not None
+            try:
+                found = await self.engine.discover_state_candidates(st, res.get("state_name", st))
+            except Exception:
+                return res
+            import datetime as _dt
+
+            cycle = _dt.date.today().year
+            if cycle % 2 == 1:
+                cycle += 1
+            cands = [
+                {
+                    "name": c.name,
+                    "party": c.party,
+                    "office": c.office,
+                    "source": c.source or "Google Search",
+                    "url": c.url,
+                    "research_query": {
+                        "name": c.name,
+                        "state": st,
+                        "cycle": cycle,
+                        "office": c.office,
+                    },
+                }
+                for c in sorted(found.candidates, key=lambda x: x.name.casefold())
+            ]
+            return {
+                "state": st,
+                "state_name": res.get("state_name", st),
+                "candidates": cands,
+                "sources_used": ["Google Search"] if cands else [],
+            }
+
+        data, cached = await self.cache.get_or_compute(
+            "state:candidates_fallback",
+            st,
+            self.default_ttl,
+            _load_fallback,
+            should_cache=lambda v: bool(v.get("candidates")),
+        )
+        return {**data, "cached": cached}
 
     async def ballot_lookup(self, q: BallotQuery) -> dict[str, Any]:
         return await fetch_ballot(
