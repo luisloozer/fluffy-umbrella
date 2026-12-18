@@ -616,6 +616,74 @@ class MergedCompatibilityTests(unittest.TestCase):
         self.assertEqual(stopped, 1)
         self.assertEqual(outcome, ["cancelled"])
 
+    def test_groq_primary_summarizer_and_keyword_patterns(self) -> None:
+        import asyncio
+        from service import _extract_keyword_patterns
+
+        patterns = _extract_keyword_patterns(
+            "We must protect Medicare and lower prescription drug costs for working families while growing jobs and the economy."
+        )
+        self.assertTrue(any("Healthcare" in p for p in patterns))
+        self.assertTrue(any("Economy & Jobs" in p for p in patterns))
+
+        groq_broad = BroadSpeechSummary(
+            speaker="Jane Doe",
+            overview="Jane Doe consistently argues for lowering healthcare costs and strengthening clean energy jobs.",
+            keyword_patterns=["Healthcare — repeatedly uses 'prescription drug costs' and 'protect Medicare'"],
+            current_event_views=["2026-10-01: Supports Medicare drug price negotiation."],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = CivicService(db_path=Path(tmpdir) / "test.db")
+
+            async def _run() -> dict:
+                await svc.startup()
+                try:
+                    with (
+                        patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test"}, clear=False),
+                        patch.object(svc, "_groq_summarize_schema", return_value=groq_broad),
+                    ):
+                        return await svc.broad_speech_summary(
+                            BroadSpeechSummaryRequest(speaker="Jane Doe"),
+                            speeches=[SpeechCandidateItem(title="Healthcare Speech", date="2026-10-01", url="")],
+                        )
+                finally:
+                    await svc.shutdown()
+
+            res = asyncio.run(_run())
+            self.assertEqual(res.get("provider"), "groq")
+            self.assertTrue(res["summary"]["keyword_patterns"])
+
+    def test_group_speeches_within_24h_and_groq_coercion(self) -> None:
+        from agents import group_speeches_within_24h
+        from service import _coerce_summary_payload
+
+        speeches = [
+            {"title": "Floor Speech A", "date": "2026-12-17", "url": "https://example.com/a"},
+            {"title": "Press Remarks B", "date": "2026-12-16", "url": "https://example.com/b"},
+            {"title": "Older Keynote C", "date": "2026-11-10", "url": "https://example.com/c"},
+        ]
+        groups = group_speeches_within_24h(speeches)
+        self.assertEqual(len(groups), 2)
+        self.assertTrue(groups[0]["is_grouped_24h"])
+        self.assertEqual(len(groups[0]["speeches"]), 2)
+        self.assertIn("24h", groups[0]["label"])
+        self.assertEqual(len(groups[1]["speeches"]), 1)
+
+        coerced = _coerce_summary_payload(
+            {
+                "speaker": "Jane Doe",
+                "overview": "She argues for lower drug prices.",
+                "keyword_patterns": None,
+                "claims_and_quotes": [{"claim": "Costs fell 10%", "kind": "fact"}],
+                "sources": [{"title": "News", "url": "https://example.com", "source_type": "article"}],
+            },
+            BroadSpeechSummary,
+        )
+        validated = BroadSpeechSummary.model_validate(coerced)
+        self.assertEqual(validated.claims_and_quotes[0].kind, "verifiable_fact_claim")
+        self.assertEqual(validated.sources[0].source_type, "news")
+
 
 if __name__ == "__main__":
     unittest.main()
