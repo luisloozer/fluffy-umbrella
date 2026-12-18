@@ -6,6 +6,7 @@ from typing import Any
 import streamlit as st
 from pydantic import ValidationError
 
+from agents import group_speeches_within_24h
 from retrieval import STATE_FIPS
 from schemas import (
     BallotQuery,
@@ -33,7 +34,7 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_runtime(runtime_version: str = "2026-12-18-v9") -> tuple[AsyncLoopRunner, CivicService]:
+def get_runtime(runtime_version: str = "2026-12-18-v10") -> tuple[AsyncLoopRunner, CivicService]:
     runner = AsyncLoopRunner()
     service = CivicService()
     runner.run(service.startup())
@@ -316,10 +317,20 @@ def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str,
             st.markdown(f"- {item}")
 
     if is_broad and summary.get("speeches_covered"):
-        with st.expander(f"Speeches Included ({len(summary['speeches_covered'])}, most recent first)", expanded=False):
-            for idx, sp in enumerate(summary["speeches_covered"], start=1):
-                venue = f" — {sp['venue_or_event']}" if sp.get("venue_or_event") else ""
-                st.markdown(f"{idx}. **{sp.get('date', 'Unknown')}** · [{sp.get('title', 'Speech')}]({sp.get('url', '')}){venue}")
+        grouped = group_speeches_within_24h(summary["speeches_covered"])
+        with st.expander(
+            f"Speeches Included ({len(summary['speeches_covered'])} across {len(grouped)} time categories, 24h grouped)",
+            expanded=False,
+        ):
+            for grp in grouped:
+                if grp["is_grouped_24h"]:
+                    st.markdown(f"**{grp['label']}**")
+                for sp in grp["speeches"]:
+                    venue = f" — {sp['venue_or_event']}" if sp.get("venue_or_event") else ""
+                    url = sp.get("url") or ""
+                    title = sp.get("title", "Speech")
+                    link_md = f"[{title}]({url})" if url else title
+                    st.markdown(f"- **{sp.get('date', 'Unknown')}** · {link_md}{venue}")
 
     if summary.get("omissions_and_caveats"):
         st.markdown("**Omissions & Caveats**")
@@ -1099,41 +1110,90 @@ with tab_specific_speech:
                     f"No speeches or essays were found for {speaker}. Try another spelling or use **Paste Transcript** / **Public Speech URL**."
                 )
             else:
-                labels = []
-                for idx, sp in enumerate(speeches):
-                    venue = f" — {sp['venue_or_event']}" if sp.get("venue_or_event") else ""
-                    labels.append(f"{idx + 1}. {sp.get('date', 'Unknown')} · {sp.get('title', 'Speech')}{venue}")
-
-                selected_idx = st.selectbox(
-                    "Choose a specific speech or essay (most recent to oldest)",
-                    options=list(range(len(speeches))),
-                    format_func=lambda i: labels[i],
-                    key="specific_pick_idx",
+                grouped = group_speeches_within_24h(speeches)
+                grp_idx = st.selectbox(
+                    "Choose a speech category (speeches within 24 hours are grouped together)",
+                    options=list(range(len(grouped))),
+                    format_func=lambda i: grouped[i]["label"],
+                    key="specific_group_idx",
                 )
-                chosen = speeches[selected_idx]
-                if chosen.get("summary_snippet"):
-                    st.caption(chosen["summary_snippet"])
-                if chosen.get("url"):
-                    st.markdown(f"[Open speech/essay source]({chosen['url']})")
+                chosen_group = grouped[grp_idx]
+                group_speeches = chosen_group["speeches"]
+
+                if len(group_speeches) > 1:
+                    st.caption(
+                        f"This 24-hour category contains {len(group_speeches)} speeches ({chosen_group['date_range']}). "
+                        "Select one below or summarize all speeches in this 24-hour window together."
+                    )
+                    sub_labels = ["All speeches in this 24-hour category"] + [
+                        f"{i + 1}. {sp.get('date', 'Unknown')} · {sp.get('title', 'Speech')}"
+                        + (f" — {sp['venue_or_event']}" if sp.get("venue_or_event") else "")
+                        for i, sp in enumerate(group_speeches)
+                    ]
+                    sub_choice = st.selectbox(
+                        "Pick a speech inside this 24-hour category",
+                        options=list(range(len(sub_labels))),
+                        format_func=lambda i: sub_labels[i],
+                        key="specific_pick_idx",
+                    )
+                    summarize_whole_group = sub_choice == 0
+                    chosen = None if summarize_whole_group else group_speeches[sub_choice - 1]
+                else:
+                    summarize_whole_group = False
+                    chosen = group_speeches[0]
+
+                if summarize_whole_group:
+                    for sp in group_speeches:
+                        u = sp.get("url") or ""
+                        t = sp.get("title", "Speech")
+                        st.markdown(f"- **{sp.get('date', 'Unknown')}** · " + (f"[{t}]({u})" if u else t))
+                elif chosen is not None:
+                    if chosen.get("summary_snippet"):
+                        st.caption(chosen["summary_snippet"])
+                    if chosen.get("url"):
+                        st.markdown(f"[Open speech/essay source]({chosen['url']})")
+
                 verify_one = st.checkbox(
                     "Verify factual claims with Google Search",
                     value=False,
                     key="specific_verify_claims",
                 )
-                if st.button("Summarize Selected Speech / Essay", type="primary", key="specific_summarize_btn"):
+                btn_label = (
+                    f"Summarize 24-Hour Category ({len(group_speeches)} speeches)"
+                    if summarize_whole_group
+                    else "Summarize Selected Speech / Essay"
+                )
+                if st.button(btn_label, type="primary", key="specific_summarize_btn"):
                     try:
                         st.session_state["specific_speech_error"] = None
-                        req = SpeechSummarizeRequest(
-                            speech_url=(chosen.get("url") or "").strip() or None,
-                            speaker=speaker,
-                            title=chosen.get("title"),
-                            date=chosen.get("date"),
-                            verify_claims=verify_one,
-                            allow_search_fallback=True,
-                        )
-                        with st.spinner(f"Summarizing '{chosen.get('title', 'speech')}'..."):
-                            res = run_async(service.summarize_speech(req), tag="speech_specific")
-                        st.session_state["specific_speech_output"] = res["summary"]
+                        if summarize_whole_group:
+                            breq = BroadSpeechSummaryRequest(
+                                speaker=speaker,
+                                state=spec_cand.get("state") if spec_cand.get("state") and len(spec_cand["state"]) == 2 else None,
+                                office=spec_cand.get("office") or None,
+                                topic=spec_cand.get("topic") or None,
+                                verify_claims=verify_one,
+                            )
+                            items = [SpeechCandidateItem(**s) for s in group_speeches]
+                            with st.spinner(f"Summarizing {len(items)} speeches in '{chosen_group['label']}'..."):
+                                res = run_async(
+                                    service.broad_speech_summary(breq, speeches=items),
+                                    tag="speech_specific",
+                                )
+                            st.session_state["specific_speech_output"] = res["summary"]
+                        else:
+                            assert chosen is not None
+                            req = SpeechSummarizeRequest(
+                                speech_url=(chosen.get("url") or "").strip() or None,
+                                speaker=speaker,
+                                title=chosen.get("title"),
+                                date=chosen.get("date"),
+                                verify_claims=verify_one,
+                                allow_search_fallback=True,
+                            )
+                            with st.spinner(f"Summarizing '{chosen.get('title', 'speech')}'..."):
+                                res = run_async(service.summarize_speech(req), tag="speech_specific")
+                            st.session_state["specific_speech_output"] = res["summary"]
                     except Exception as exc:
                         st.session_state["specific_speech_output"] = None
                         st.session_state["specific_speech_error"] = (
