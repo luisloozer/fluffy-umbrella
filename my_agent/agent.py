@@ -88,7 +88,7 @@ try:
     from google.adk.agents.llm_agent import Agent
 
     root_agent = Agent(
-        model=get_secret("GEMINI_MODEL", "gemini-flash-latest"),
+        model=get_secret("GEMINI_MODEL", "gemini-3.8-flash"),
         name="root_agent",
         description=CIVIC_ASSISTANT_DESCRIPTION,
         instruction=CIVIC_ASSISTANT_INSTRUCTION,
