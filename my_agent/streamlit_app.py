@@ -32,7 +32,7 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_runtime(runtime_version: str = "2026-12-17-v2") -> tuple[AsyncLoopRunner, CivicService]:
+def get_runtime(runtime_version: str = "2026-12-18-v3") -> tuple[AsyncLoopRunner, CivicService]:
     runner = AsyncLoopRunner()
     service = CivicService()
     runner.run(service.startup())
@@ -241,6 +241,11 @@ def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str,
     st.markdown("### Broad Summary Overview" if is_broad else "### Overview")
     st.write(summary.get("overview", ""))
 
+    if summary.get("current_event_views"):
+        st.markdown("### Highlighted Views on Current Events")
+        for view in summary["current_event_views"]:
+            st.markdown(f"- {view}")
+
     c1, c2 = st.columns(2)
     with c1:
         st.markdown("**Main Themes**")
@@ -315,6 +320,7 @@ def _build_metadata_fallback_summary(
             "so retrieved titles and excerpts are summarized below."
         ),
         "speeches_covered": speeches,
+        "current_event_views": highlights[:5],
         "main_themes": highlights[:8],
         "policy_proposals": [],
         "evolution_or_consistency": [],
@@ -809,6 +815,9 @@ with tab_speech:
                         if cand.get("speech_count"):
                             sp_srcs = ", ".join(cand.get("speech_sources") or [])
                             speech_badge = f" · 🎙️ {cand['speech_count']} speech matches ({sp_srcs})"
+                        elif cand.get("speech_sources"):
+                            sp_srcs = ", ".join(cand.get("speech_sources") or [])
+                            speech_badge = f" · 🎙️ Transcripts via {sp_srcs}"
                         sub = f"{cand.get('office', '')} · Source: {cand.get('source', '')}{speech_badge}".strip(" ·")
                         _render_person_action_row(
                             cand["name"],
