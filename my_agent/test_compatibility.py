@@ -485,6 +485,44 @@ class MergedCompatibilityTests(unittest.TestCase):
             self.assertIn("gemini-flash-latest", fake_models.models_tried)
             self.assertEqual(engine.search_model, "gemini-3.8-flash")
 
+    def test_model_429_retries_and_direct_transcript_uses_single_call(self) -> None:
+        import asyncio
+
+        class _RateLimitError(Exception):
+            status_code = 429
+
+        class _RateLimitModels:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            async def generate_content(self, **kwargs):
+                model = kwargs["model"]
+                self.calls.append(model)
+                if model == "gemini-3.8-flash":
+                    raise _RateLimitError("429 RESOURCE_EXHAUSTED retry in 0.5s")
+                return SimpleNamespace(
+                    parsed=BroadSpeechSummary(
+                        speaker="Jane Doe",
+                        overview="Direct transcript synthesis.",
+                        claims_and_quotes=[
+                            SpeechClaim(claim="Grid costs fell 12%", kind="verifiable_fact_claim")
+                        ],
+                    ),
+                    text="",
+                    candidates=[],
+                )
+
+        fake_models = _RateLimitModels()
+        fake_client = SimpleNamespace(vertexai=False, aio=SimpleNamespace(models=fake_models))
+        engine = CivicAgentEngine(fake_client)  # type: ignore[arg-type]
+        speeches = [SpeechCandidateItem(title="Energy Remarks", date="2026-10-10", url="https://example.com/e")]
+        transcripts = [{"title": "Energy Remarks", "date": "2026-10-10", "url": "https://example.com/e", "excerpt": "A" * 800}]
+        summary = asyncio.run(engine.summarize_all_speeches("Jane Doe", speeches, transcripts=transcripts))
+        self.assertEqual(summary.overview, "Direct transcript synthesis.")
+        self.assertEqual(summary.claims_and_quotes[0].claim, "Grid costs fell 12%")
+        # Primary 3.8-flash tried twice (initial + backoff retry), then fell back to 3.5-flash in a single synth phase.
+        self.assertEqual(fake_models.calls, ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.5-flash"])
+
 
 if __name__ == "__main__":
     unittest.main()
