@@ -40,7 +40,9 @@ if __package__:
         CandidateQuery,
         CivicAssistantRequest,
         ComparisonRequest,
+        ComparisonSynthesis,
         CurrentEventViewsQuery,
+        CurrentEventViewsReport,
         FederalBillQuery,
         FederalRegisterQuery,
         GovInfoQuery,
@@ -80,7 +82,9 @@ else:
         CandidateQuery,
         CivicAssistantRequest,
         ComparisonRequest,
+        ComparisonSynthesis,
         CurrentEventViewsQuery,
+        CurrentEventViewsReport,
         FederalBillQuery,
         FederalRegisterQuery,
         GovInfoQuery,
@@ -209,6 +213,49 @@ _ISSUE_BUCKETS: dict[str, tuple[str, ...]] = {
     "Education & Families": ("education", "schools", "students", "teachers", "families", "childcare", "college"),
     "Foreign Policy & Security": ("defense", "military", "veterans", "ukraine", "israel", "china", "nato", "foreign", "allies"),
 }
+
+
+def _estimate_views_from_keyword_context(
+    text: str, speaker: str | None = None, max_views: int = 5
+) -> list[str]:
+    """Infer synthesized views on topics by inspecting the speaker's response immediately after mentioning key terms."""
+    clean = " ".join(text.split())
+    if not clean:
+        return []
+    who = speaker or "The speaker"
+    sentences = [
+        s.strip()
+        for s in _SENTENCE_SPLIT_RE.split(clean)
+        if 45 <= len(s.strip()) <= 380 and not _BOILERPLATE_RE.search(s)
+    ]
+    if not sentences:
+        return []
+
+    estimated: list[tuple[int, str]] = []
+    for issue, kws in _ISSUE_BUCKETS.items():
+        best_response = ""
+        hits = 0
+        for idx, sent in enumerate(sentences):
+            low = sent.casefold()
+            matched_kw = next((kw for kw in kws if re.search(rf"\b{re.escape(kw)}\b", low)), None)
+            if not matched_kw:
+                continue
+            hits += 1
+            if not best_response:
+                # Look at the clause immediately following the keyword, plus the next sentence if short.
+                pos = low.find(matched_kw)
+                after = sent[pos:].strip(" ,;:-")
+                if len(after) < 70 and idx + 1 < len(sentences):
+                    after = f"{after} {sentences[idx + 1]}"
+                # Strip quotation marks so output reads as a synthesized view estimate rather than a raw quote.
+                after_clean = after.replace('"', "").replace("“", "").replace("”", "").strip()
+                best_response = after_clean[:260].rstrip(" ,;:-")
+        if best_response:
+            estimated.append(
+                (hits, f"{issue}: Based on remarks following mentions of this issue, {who} emphasizes {best_response[0].lower() + best_response[1:] if len(best_response) > 1 else best_response}.")
+            )
+    estimated.sort(key=lambda x: x[0], reverse=True)
+    return [line for _, line in estimated[:max_views]]
 
 
 def _extract_keyword_patterns(text: str, max_issues: int = 5) -> list[str]:
@@ -490,28 +537,52 @@ class CivicService:
         return {**data, "cached": cached}
 
     async def current_event_views(self, q: CurrentEventViewsQuery) -> dict[str, Any]:
-        if self.engine is None:
-            raise ServiceError(503, "Gemini API credentials not configured.")
+        if self.engine is None and not get_secret("GROQ_API_KEY"):
+            raise ServiceError(503, "AI API credentials not configured.")
         http = self._require_http()
         key = q.model_dump_json()
 
         async def _compute() -> dict[str, Any]:
-            official = await fetch_official_records(
-                http, self.cache, q.politician, q.state, q.cycle
+            official, speeches_res = await asyncio.gather(
+                fetch_official_records(http, self.cache, q.politician, q.state, q.cycle),
+                fetch_official_speeches(
+                    http, self.cache, q.politician, state=q.state, office=q.office, topic=q.topic, limit=6
+                ),
             )
-            assert self.engine is not None
-            try:
-                views = await self.engine.summarize_current_event_views(q, official)
-            except Exception as exc:
-                raise ServiceError(502, "Failed to synthesize current-event views.") from exc
+            speeches = speeches_res.get("speeches") or []
+            groq_prompt = (
+                f"Estimate {q.politician}'s actual views on the current event/topic: '{q.topic}'.\n"
+                "Method: Locate where they mention key terms related to this topic across the retrieved speeches, "
+                "remarks, and records, and analyze their substantive responses immediately following those mentions "
+                "to estimate their actual position (do NOT just list bare quotes or titles).\n"
+                f"Query: {q.model_dump_json()}\n"
+                f"Official records: {json.dumps(official, ensure_ascii=False)[:6000]}\n"
+                f"Retrieved speeches/remarks on topic: {json.dumps(speeches, ensure_ascii=False)[:18000]}"
+            )
+
+            views: CurrentEventViewsReport | None = None
+            gemini_err: str | None = None
+            if get_secret("GROQ_API_KEY"):
+                views = await self._groq_summarize_schema(groq_prompt, CurrentEventViewsReport)
+            if views is None and self.engine is not None:
+                try:
+                    views = await asyncio.wait_for(
+                        self.engine.summarize_current_event_views(q, official), timeout=25.0
+                    )
+                except Exception as exc:
+                    gemini_err = _describe_exception(exc)
+            if views is None:
+                raise ServiceError(
+                    502, f"Failed to synthesize current-event views ({gemini_err or 'AI unavailable'})."
+                )
             return {
                 "query": q.model_dump(),
                 "records": official,
                 "views": views.model_dump(),
-                "notice": "Statements are attributed to retrieved sources and require independent review.",
+                "notice": "Estimated views are synthesized from responses following mentions of this topic in retrieved sources.",
             }
 
-        data, cached = await self.cache.get_or_compute("views:v1", key, self.default_ttl, _compute)
+        data, cached = await self.cache.get_or_compute("views:v2", key, self.default_ttl, _compute)
         return {**data, "cached": cached}
 
     async def _groq_summarize_schema(
@@ -529,20 +600,35 @@ class CivicService:
         if schema is BroadSpeechSummary:
             template = (
                 '{"speaker": "string", "overview": "1-2 cohesive paragraphs stating their actual views", '
-                '"keyword_patterns": ["Issue — recurring keywords/phrases and framing"], '
-                '"current_event_views": ["YYYY-MM-DD: stance on current event"], '
+                '"current_event_views": ["Topic (YYYY-MM): synthesized third-person view estimated from responses after mentioning this topic — NOT a raw quote"], '
                 '"main_themes": ["string"], "policy_proposals": ["string"], '
                 '"evolution_or_consistency": ["string"], '
                 '"claims_and_quotes": [{"claim": "string", "kind": "verifiable_fact_claim|policy_proposal|opinion_or_rhetoric", "quote": "string or null"}], '
                 '"omissions_and_caveats": ["string"], '
                 '"sources": [{"title": "string", "url": "string", "date": "YYYY-MM-DD or null", "source_type": "speech_or_statement"}]}'
             )
+        elif schema is CurrentEventViewsReport:
+            template = (
+                '{"politician": "string", "topic": "string", '
+                '"summary": "cohesive paragraph estimating their actual view on this topic from responses following key term mentions", '
+                '"dated_positions": [{"statement": "synthesized position explanation (not a bare quote)", "attribution": "source and date", "kind": "stated_position", "source_url": "string or null"}], '
+                '"stance_shifts_or_nuance": ["string"], '
+                '"related_actions": [{"statement": "string", "attribution": "string", "kind": "fact", "source_url": "string or null"}], '
+                '"missing_evidence": ["string"], '
+                '"sources": [{"title": "string", "url": "string", "date": "YYYY-MM-DD or null", "source_type": "speech_or_statement"}]}'
+            )
+        elif schema is ComparisonSynthesis:
+            template = (
+                '{"overview": "balanced paragraph comparing each politician\'s estimated views", '
+                '"shared_positions": ["string"], '
+                '"issue_comparisons": [{"issue": "string", "positions": [{"politician": "string", "position": "synthesized estimated view from responses after mentioning this issue", "source_urls": ["string"]}], "key_differences": "string", "evidence_gaps": "string or null"}], '
+                '"record_contrasts": ["string"], "methodology_note": "string"}'
+            )
         else:
             template = (
                 '{"speaker": "string or null", "title": "string or null", "date": "string or null", '
                 '"overview": "4-6 sentence cohesive paragraph stating their actual views", '
-                '"keyword_patterns": ["Issue — recurring keywords/phrases and framing"], '
-                '"current_event_views": ["stance on current event"], '
+                '"current_event_views": ["Topic: synthesized third-person view estimated from responses after mentioning this topic — NOT a raw quote"], '
                 '"main_themes": ["string"], "policy_proposals": ["string"], '
                 '"claims_and_quotes": [{"claim": "string", "kind": "verifiable_fact_claim|policy_proposal|opinion_or_rhetoric", "quote": "string or null"}], '
                 '"omissions_and_caveats": ["string"], '
@@ -568,9 +654,10 @@ class CivicService:
                                 "role": "system",
                                 "content": (
                                     "You are a strictly neutral, non-partisan civic analyst. "
-                                    "Focus on identifying patterns in recurring keywords, phrases, and framing "
-                                    "the politician uses on specific issues, and write cohesive prose paragraphs "
-                                    "directly stating their views. Return ONLY valid JSON matching this shape:\n"
+                                    "Internally locate where the politician mentions key issue terms and analyze "
+                                    "their exact responses immediately following those mentions to estimate their actual "
+                                    "views on those topics. Write cohesive third-person prose views (NEVER raw quotes "
+                                    "or bare titles in overview or current_event_views). Return ONLY valid JSON matching:\n"
                                     f"{template}"
                                 ),
                             },
@@ -584,7 +671,9 @@ class CivicService:
                 cleaned = fence_re.sub("", raw).strip()
                 parsed_dict = json.loads(cleaned)
                 if isinstance(parsed_dict, dict):
-                    return schema.model_validate(_coerce_summary_payload(parsed_dict, schema))
+                    if schema in (BroadSpeechSummary, SpeechSummary):
+                        return schema.model_validate(_coerce_summary_payload(parsed_dict, schema))
+                    return schema.model_validate(parsed_dict)
             except Exception:
                 continue
         return None
@@ -657,7 +746,7 @@ class CivicService:
             date=q.date,
             overview=overview,
             keyword_patterns=_extract_keyword_patterns(speech_text),
-            current_event_views=sentences[:4],
+            current_event_views=_estimate_views_from_keyword_context(speech_text, q.speaker),
             main_themes=[s[:140] for s in sentences[:4]],
             policy_proposals=[c.claim for c in claims if c.kind == "policy_proposal"][:4],
             claims_and_quotes=claims,
@@ -736,7 +825,7 @@ class CivicService:
             overview=overview,
             speeches_covered=ordered,
             keyword_patterns=_extract_keyword_patterns(combined_text),
-            current_event_views=sentences[:4] or [f"{s.date}: {s.title}" for s in ordered[:4]],
+            current_event_views=_estimate_views_from_keyword_context(combined_text, q.speaker),
             main_themes=[s.title for s in ordered[:6]],
             policy_proposals=[c.claim for c in claims if c.kind == "policy_proposal"][:4],
             evolution_or_consistency=[],
@@ -812,12 +901,14 @@ class CivicService:
             groq_prompt = (
                 f"Read the ENTIRE speech or essay text below by {q.speaker or 'the speaker'} "
                 f"(title: {q.title or 'Speech'}, date: {q.date or 'Unknown'}) from beginning to end.\n"
+                "Method: Internally find where the speaker mentions key issue/current-event terms and examine "
+                "their exact responses immediately following those mentions to estimate their actual views.\n"
                 "1. Write `overview` as a cohesive 4-6 sentence prose paragraph directly stating their "
                 "actual views, policy positions, reasoning, and conclusions from the full text. "
                 "DO NOT just repeat the title or write generic meta-commentary.\n"
-                "2. Focus heavily on `keyword_patterns`: identify patterns in recurring keywords, phrases, "
-                "and framing the speaker uses regarding specific issues.\n"
-                "3. Extract `claims_and_quotes` (main claims & verbatim quotes) and `current_event_views`.\n\n"
+                "2. Write `current_event_views` as synthesized third-person estimated views per topic "
+                "(e.g., 'Healthcare: Supports ... and argues ...'), NEVER raw verbatim quotes or titles.\n"
+                "3. Extract `claims_and_quotes` (main claims & short verbatim quotes).\n\n"
                 f"--- FULL SPEECH / ESSAY TEXT ---\n{speech_text[:40000]}"
             )
 
@@ -877,7 +968,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech:v4",
+            "speech:v5",
             cache_key,
             self.default_ttl,
             _compute,
@@ -1199,14 +1290,14 @@ class CivicService:
             ]
             groq_prompt = (
                 f"Read the ENTIRE text of every speech and essay provided below for {q.speaker} from beginning to end.\n"
+                "Method: Internally locate where they mention key issue/current-event terms and examine their "
+                "responses immediately following those mentions to estimate their actual views on each topic.\n"
                 "1. Write `overview` as a substantive, detailed 1-2 paragraph prose summary directly explaining "
                 f"{q.speaker}'s actual views, policy stances, reasoning, and arguments on current events from the text. "
                 "NEVER simply list speech titles, dates, or say 'Found N speeches'.\n"
-                "2. Focus heavily on `keyword_patterns`: identify clear patterns in recurring keywords, "
-                f"phrases, and rhetorical framing {q.speaker} uses regarding specific issues "
-                "(format each bullet as 'Issue — recurring keywords/phrases and how they frame it').\n"
-                "3. Populate `claims_and_quotes` with main claims and verbatim quotes from the text, and "
-                "`current_event_views` with dated positions.\n"
+                "2. Write `current_event_views` as synthesized third-person estimated views per current-event topic "
+                "(e.g., 'Economy (2026-12): Argues ... and proposes ...') — NEVER raw verbatim quotes or bare titles.\n"
+                "3. Populate `claims_and_quotes` with main claims and short verbatim quotes from the text.\n"
                 f"Speech records: {json.dumps(speech_meta, ensure_ascii=False)}\n"
                 f"Full speech/essay texts: {json.dumps(transcripts, ensure_ascii=False)[:40000]}"
             )
@@ -1288,7 +1379,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech_broad:v5",
+            "speech_broad:v6",
             cache_key,
             self.default_ttl,
             _compute,
@@ -1314,25 +1405,57 @@ class CivicService:
         results = list(await asyncio.gather(*(self.research_candidate(c) for c in queries)))
 
         comparison = None
-        if self.engine is not None and all(r.get("report") for r in results):
+        if self.engine is not None or get_secret("GROQ_API_KEY"):
             comp_key = q.model_dump_json()
 
             async def _compute_comparison() -> dict[str, Any]:
-                assert self.engine is not None
+                http = self._require_http()
+                # Also attach recent speeches for each candidate so comparisons estimate views from speech responses.
+                speech_lists = await asyncio.gather(
+                    *(
+                        fetch_official_speeches(
+                            http,
+                            self.cache,
+                            r["candidate"]["name"],
+                            state=r["candidate"].get("state"),
+                            office=r["candidate"].get("office"),
+                            topic=", ".join(q.topics) if q.topics else None,
+                            limit=5,
+                        )
+                        for r in results
+                    )
+                )
                 bundles = [
                     {
                         "candidate": r["candidate"],
                         "records": r["records"],
                         "report": r["report"],
+                        "recent_speeches": sl.get("speeches", []),
                     }
-                    for r in results
+                    for r, sl in zip(results, speech_lists)
                 ]
-                synth = await self.engine.compare_politicians(bundles, q.topics)
-                return synth.model_dump()
+                if get_secret("GROQ_API_KEY"):
+                    topic_str = ", ".join(q.topics) if q.topics else "major policy areas and current events"
+                    groq_cmp_prompt = (
+                        f"Create a balanced, side-by-side ComparisonSynthesis across these politicians on: {topic_str}.\n"
+                        "For each topic, examine each politician's responses immediately after mentioning key terms "
+                        "related to that topic in their reports and speeches to estimate their actual view "
+                        "(write synthesized third-person viewpoint explanations, not raw quotes).\n"
+                        f"Candidate bundles: {json.dumps(bundles, ensure_ascii=False)[:36000]}"
+                    )
+                    groq_synth = await self._groq_summarize_schema(groq_cmp_prompt, ComparisonSynthesis)
+                    if groq_synth is not None:
+                        return groq_synth.model_dump()
+                if self.engine is not None:
+                    synth = await asyncio.wait_for(
+                        self.engine.compare_politicians(bundles, q.topics), timeout=25.0
+                    )
+                    return synth.model_dump()
+                raise RuntimeError("No comparison summarizer available")
 
             try:
                 comparison, _ = await self.cache.get_or_compute(
-                    "compare:v2", comp_key, self.default_ttl, _compute_comparison
+                    "compare:v3", comp_key, self.default_ttl, _compute_comparison
                 )
             except Exception:
                 comparison = None
