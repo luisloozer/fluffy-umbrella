@@ -14,7 +14,6 @@ KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "CONGRESS_API_KEY": ("CONGRESS_API_KEY", "con_key"),
     "OPENSTATES_API_KEY": ("OPENSTATES_API_KEY", "states_key"),
     "GOVINFO_API_KEY": ("GOVINFO_API_KEY", "govinfo_key"),
-    "LIBRETRANSLATE_API_KEY": ("LIBRETRANSLATE_API_KEY", "libretranslate_key"),
 }
 
 _REVERSE_ALIASES: dict[str, str] = {
