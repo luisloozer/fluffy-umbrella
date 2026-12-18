@@ -14,8 +14,9 @@ KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "CONGRESS_API_KEY": ("CONGRESS_API_KEY", "con_key"),
     "OPENSTATES_API_KEY": ("OPENSTATES_API_KEY", "states_key"),
     "GOVINFO_API_KEY": ("GOVINFO_API_KEY", "govinfo_key"),
-    "GROQ_API_KEY": ("GROQ_API_KEY", "groq_key"),
-    "HF_TOKEN": ("HF_TOKEN", "HUGGINGFACE_API_KEY", "hf_key"),
+    "GROQ_API_KEY": ("GROQ_API_KEY", "groq_key", "groq_api_key", "GROQ_KEY"),
+    "HF_TOKEN": ("HF_TOKEN", "HUGGINGFACE_API_KEY", "hf_key", "hf_token"),
+    "DIGITAL_DEMOCRACY_API_KEY": ("DIGITAL_DEMOCRACY_API_KEY", "digital_democracy_key", "dd_key"),
 }
 
 _REVERSE_ALIASES: dict[str, str] = {
