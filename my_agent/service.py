@@ -28,6 +28,7 @@ if __package__:
     )
     from .schemas import (
         BallotQuery,
+        BroadSpeechSummaryRequest,
         CandidateQuery,
         CivicAssistantRequest,
         ComparisonRequest,
@@ -35,6 +36,8 @@ if __package__:
         FederalBillQuery,
         FederalRegisterQuery,
         GovInfoQuery,
+        SpeechCandidateItem,
+        SpeechSearchRequest,
         SpeechSummarizeRequest,
         StateBillsQuery,
         TranslationRequest,
@@ -58,6 +61,7 @@ else:
     )
     from schemas import (
         BallotQuery,
+        BroadSpeechSummaryRequest,
         CandidateQuery,
         CivicAssistantRequest,
         ComparisonRequest,
@@ -65,6 +69,8 @@ else:
         FederalBillQuery,
         FederalRegisterQuery,
         GovInfoQuery,
+        SpeechCandidateItem,
+        SpeechSearchRequest,
         SpeechSummarizeRequest,
         StateBillsQuery,
         TranslationRequest,
@@ -253,13 +259,37 @@ class CivicService:
         http = self._require_http()
 
         speech_text = q.text
+        scrape_error: ServiceError | None = None
         if not speech_text and q.speech_url:
             try:
                 speech_text = await fetch_speech_text(http, q.speech_url)
             except ValueError as exc:
-                raise ServiceError(400, str(exc)) from exc
+                scrape_error = ServiceError(400, str(exc))
             except httpx.HTTPError as exc:
-                raise ServiceError(502, "Could not fetch speech URL.") from exc
+                scrape_error = ServiceError(502, "Could not fetch speech URL.")
+
+        if scrape_error is not None:
+            if not q.allow_search_fallback:
+                raise scrape_error
+            cache_key = f"fallback|{q.speech_url or ''}|{q.speaker or ''}|{q.title or ''}|{q.date or ''}|{q.verify_claims}"
+
+            async def _compute_fallback() -> dict[str, Any]:
+                assert self.engine is not None
+                try:
+                    summary = await self.engine.summarize_speech_by_search(q)
+                except Exception as exc:
+                    raise ServiceError(502, "Speech summarization failed.") from exc
+                return {
+                    "summary": summary.model_dump(),
+                    "char_count": 0,
+                    "verified_claims": q.verify_claims,
+                    "fallback_used": True,
+                }
+
+            data, cached = await self.cache.get_or_compute(
+                "speech:v1", cache_key, self.default_ttl, _compute_fallback
+            )
+            return {**data, "cached": cached}
 
         assert speech_text is not None
         digest = hashlib.sha256(speech_text.encode("utf-8")).hexdigest()
@@ -278,6 +308,97 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute("speech:v1", cache_key, self.default_ttl, _compute)
+        return {**data, "cached": cached}
+
+    async def find_speeches(self, q: SpeechSearchRequest) -> dict[str, Any]:
+        """Discover public speeches by a politician, sorted chronologically (most recent first)."""
+        if self.engine is None:
+            raise ServiceError(503, "Gemini API credentials not configured.")
+        cache_key = q.model_dump_json()
+
+        async def _compute() -> dict[str, Any]:
+            assert self.engine is not None
+            try:
+                result = await self.engine.discover_speeches(
+                    q.speaker,
+                    state=q.state,
+                    office=q.office,
+                    topic=q.topic,
+                    limit=q.limit,
+                )
+            except Exception as exc:
+                raise ServiceError(502, "Failed to discover speeches.") from exc
+            return result.model_dump()
+
+        data, cached = await self.cache.get_or_compute(
+            "speech_list:v1",
+            cache_key,
+            self.default_ttl,
+            _compute,
+            should_cache=lambda v: bool(v.get("speeches")),
+        )
+        return {**data, "cached": cached}
+
+    async def broad_speech_summary(
+        self,
+        q: BroadSpeechSummaryRequest,
+        speeches: list[SpeechCandidateItem] | None = None,
+    ) -> dict[str, Any]:
+        """Generate a Broad Summary covering all discovered speeches for a politician."""
+        if self.engine is None:
+            raise ServiceError(503, "Gemini API credentials not configured.")
+        http = self._require_http()
+
+        if speeches is None:
+            discovered = await self.find_speeches(
+                SpeechSearchRequest(
+                    speaker=q.speaker,
+                    state=q.state,
+                    office=q.office,
+                    topic=q.topic,
+                    limit=10,
+                )
+            )
+            speeches = [SpeechCandidateItem(**s) for s in discovered.get("speeches", [])]
+
+        if not speeches:
+            raise ServiceError(404, f"No public speeches found for {q.speaker}.")
+
+        cache_key = f"{q.model_dump_json()}|{','.join(s.url for s in speeches)}"
+
+        async def _fetch_one(item: SpeechCandidateItem) -> dict[str, str] | None:
+            if not item.url:
+                return None
+            try:
+                txt = await fetch_speech_text(http, item.url)
+                return {"title": item.title, "date": item.date, "url": item.url, "excerpt": txt[:12000]}
+            except Exception:
+                return None
+
+        async def _compute() -> dict[str, Any]:
+            assert self.engine is not None
+            fetched = await asyncio.gather(*(_fetch_one(s) for s in speeches[:5]))
+            transcripts = [f for f in fetched if f is not None]
+            try:
+                summary = await self.engine.summarize_all_speeches(
+                    q.speaker,
+                    speeches,
+                    transcripts=transcripts,
+                    topic=q.topic,
+                    verify_claims=q.verify_claims,
+                )
+            except Exception as exc:
+                raise ServiceError(502, "Broad speech summarization failed.") from exc
+            return {
+                "summary": summary.model_dump(),
+                "speeches_count": len(speeches),
+                "transcripts_fetched": len(transcripts),
+                "verified_claims": q.verify_claims,
+            }
+
+        data, cached = await self.cache.get_or_compute(
+            "speech_broad:v1", cache_key, self.default_ttl, _compute
+        )
         return {**data, "cached": cached}
 
     async def compare_politicians(self, q: ComparisonRequest) -> dict[str, Any]:
