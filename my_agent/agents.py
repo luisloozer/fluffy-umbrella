@@ -116,12 +116,29 @@ def _extract_official_urls(official_records: list[dict[str, Any]]) -> list[dict[
     return urls
 
 
+_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
 def _parse_schema(response: Any, schema: type[SchemaT]) -> SchemaT:
     parsed = getattr(response, "parsed", None)
     if isinstance(parsed, schema):
         return parsed
-    text = getattr(response, "text", None) or ""
-    return schema.model_validate_json(text)
+    if isinstance(parsed, dict):
+        return schema.model_validate(parsed)
+    raw_text = (getattr(response, "text", None) or "").strip()
+    if not raw_text:
+        candidates = getattr(response, "candidates", None) or []
+        finish_reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+        raise ValueError(f"Empty model response (finish_reason={finish_reason}).")
+    cleaned = _FENCE_RE.sub("", raw_text).strip()
+    try:
+        return schema.model_validate_json(cleaned)
+    except Exception:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return schema.model_validate_json(cleaned[start : end + 1])
+        raise
 
 
 _DATE_PARTS_RE = re.compile(r"(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?")
@@ -355,8 +372,9 @@ class CivicAgentEngine:
     ) -> SpeechListResult:
         """Find public speeches by a politician, ordered chronologically from most recent to oldest."""
         today = datetime.date.today().isoformat()
+        search_speaker = speaker.title() if speaker.isupper() else speaker
         context = {
-            "speaker": speaker,
+            "speaker": search_speaker,
             "state": state,
             "office": office,
             "topic": topic,
@@ -364,22 +382,59 @@ class CivicAgentEngine:
         }
         gather_prompt = (
             f"Today's date is {today}. Find up to {limit} verified public speeches, floor remarks, "
-            "keynote addresses, or full speech transcripts by the politician below.\n"
+            "press conference remarks, keynote addresses, or full speech transcripts by the politician below.\n"
             f"Context: {json.dumps(context, ensure_ascii=False)}\n"
             "For each speech, capture the exact title/event, exact date (YYYY-MM-DD when available), "
             "venue or occasion, a one-sentence neutral summary, and a verified URL."
         )
 
-        def build_synth(notes: str, web_sources: list[dict[str, str]]) -> str:
-            return (
-                "Return a SpeechListResult listing only verified public speeches found in the notes. "
-                "Order speeches from most recent to oldest. Cite ONLY URLs from the allowed list.\n"
-                f"Context: {json.dumps(context, ensure_ascii=False)}\n"
-                f"Research notes:\n{notes}\n\n"
-                f"Allowed citable sources: {json.dumps(web_sources, ensure_ascii=False)}"
+        notes, web_sources = await self._grounded_gather(gather_prompt)
+        if not notes and not web_sources:
+            return SpeechListResult(
+                speaker=search_speaker,
+                speeches=[],
+                notes="No matching public speeches were returned by web search.",
             )
 
-        res = await self._run_grounded_pipeline(gather_prompt, build_synth, SpeechListResult)
+        synth_prompt = (
+            "Return a SpeechListResult listing only verified public speeches found in the notes. "
+            "Order speeches from most recent to oldest. Cite ONLY URLs from the allowed list "
+            '(or use "" if a verified speech in the notes has no matching URL in the allowed list). '
+            "If no verified speeches are present, return an empty `speeches` list.\n"
+            f"Context: {json.dumps(context, ensure_ascii=False)}\n"
+            f"Research notes:\n{notes}\n\n"
+            f"Allowed citable sources: {json.dumps(web_sources, ensure_ascii=False)}"
+        )
+
+        try:
+            res = await self._synthesize(synth_prompt, SpeechListResult)
+        except ValueError:
+            fallback_items = [
+                SpeechCandidateItem(
+                    title=src.get("title") or "Public Speech Source",
+                    date="Unknown",
+                    url=src["url"],
+                )
+                for src in web_sources[:limit]
+                if src.get("url")
+            ]
+            return SpeechListResult(
+                speaker=search_speaker,
+                speeches=fallback_items,
+                notes="Structured speech parsing failed; showing grounded source links from web search.",
+                sources=[
+                    AttributedSource(
+                        title=src.get("title") or "Web Source",
+                        url=src["url"],
+                        source_type="web",
+                    )
+                    for src in web_sources[:limit]
+                    if src.get("url")
+                ],
+            )
+
+        if not res.speaker:
+            res.speaker = search_speaker
         res.speeches = sort_speeches_newest_first(res.speeches)[:limit]
         return res
 
