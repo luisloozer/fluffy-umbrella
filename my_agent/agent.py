@@ -3,6 +3,7 @@ from __future__ import annotations
 if __package__:
     from .config import get_secret
     from .congress_tools import get_bill_info, get_bill_text
+    from .fec_tools import get_candidate_finances, search_candidates
     from .federal_register_tools import get_federal_register_document, search_federal_register
     from .govinfo_tools import (
         get_govinfo_package_summary,
@@ -11,6 +12,7 @@ if __package__:
     )
     from .language_tools import get_translation_glossary
     from .openstates_tools import find_state_legislators, get_state_bill, search_state_bills
+    from .translater_tools import list_translation_languages, translate_text
 else:
     from config import get_secret
     from congress_tools import get_bill_info, get_bill_text
@@ -23,6 +25,7 @@ else:
     )
     from language_tools import get_translation_glossary
     from openstates_tools import find_state_legislators, get_state_bill, search_state_bills
+    from translater_tools import list_translation_languages, translate_text
 
 CIVIC_ASSISTANT_DESCRIPTION = (
     "Explains US federal and state bills, regulations, official documents and "
@@ -49,7 +52,7 @@ CIVIC_ASSISTANT_INSTRUCTION = (
     "the neutral wording it describes, keeping a source's own labels in "
     "quotation marks with attribution. Then call translate_text on the English "
     "text, one or two paragraphs at a time (or translate carefully yourself if "
-    "LibreTranslate is unavailable, clearly noting that). Check the translation "
+    "the translation tool returns an error, clearly noting that). Check the translation "
     "against the glossary's approved renderings and fix any term that doesn't match. "
     "Do not add, remove or soften anything. "
     "Always say that the translation is automatic and may contain errors, and "
@@ -76,6 +79,8 @@ CIVIC_TOOLS = [
     get_state_bill,
     find_state_legislators,
     get_translation_glossary,
+    translate_text,
+    list_translation_languages,
 ]
 
 # Optional ADK root_agent export so `adk web` / `adk run` also work alongside Streamlit/FastAPI.
@@ -91,4 +96,3 @@ try:
     )
 except ImportError:
     root_agent = None
-
