@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import html
 import ipaddress
 import re
 import socket
@@ -9,7 +10,7 @@ import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
@@ -1008,6 +1009,36 @@ _SRT_TIMECODE_RE = re.compile(
     r"(?:^\d+\s*$|^\d{2}:\d{2}:\d{2}[.,]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[.,]\d{3}.*$|^WEBVTT.*$)",
     re.MULTILINE,
 )
+_CSPAN_TOPIC_FREQ_RE = re.compile(
+    r"(?:Sponsor:\s*[^\n.]{2,120}?\s*)?TOPIC\s+FREQUENCY(?:\s+[A-Za-z][A-Za-z0-9.'-]*\s+\d+\s*,?)+",
+    re.IGNORECASE,
+)
+_CSPAN_HEADER_RE = re.compile(
+    r"\b(?:CSPAN|C-SPAN)\d*\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}(?:am|pm)?(?:-\d{1,2}:\d{2}(?:am|pm)?)?\s*(?:EST|EDT|CST|CDT|PST|PDT|UTC)?",
+    re.IGNORECASE,
+)
+_CLOCK_STAMP_RE = re.compile(r"\b\d{1,2}:\d{2}\s*(?:am|pm)\s*(?:>>)?", re.IGNORECASE)
+_NAV_CLUSTER_RE = re.compile(
+    r"(?:\b(?:Jobs|Volunteer|About|Blog|Events|Projects|Help|Donate|Contact|Home|Search|Menu|Navigation|Sign\s+Up|Subscribe|Privacy\s+Policy|Terms\s+of\s+Use)\b[\s|·/•:-]*){4,}",
+    re.IGNORECASE,
+)
+_SPONSOR_LINE_RE = re.compile(r"\bSponsor:\s*[A-Z][A-Za-z0-9 &,'()-]{2,90}(?=\s|$)")
+
+
+def clean_transcript_text(raw: str) -> str:
+    """Strip C-SPAN metadata, navigation menus, caption markers, and boilerplate from transcripts."""
+    if not raw:
+        return ""
+    text = html.unescape(raw)
+    text = _CSPAN_TOPIC_FREQ_RE.sub(" ", text)
+    text = _CSPAN_HEADER_RE.sub(" ", text)
+    text = _CLOCK_STAMP_RE.sub(" ", text)
+    text = _NAV_CLUSTER_RE.sub(" ", text)
+    text = _SPONSOR_LINE_RE.sub(" ", text)
+    text = text.replace(">>", " ")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
 
 async def _fetch_wikisource_full_text(client: httpx.AsyncClient, url: str) -> str | None:
@@ -1030,7 +1061,7 @@ async def _fetch_wikisource_full_text(client: httpx.AsyncClient, url: str) -> st
             return None
         parser = _ReadableHTMLParser()
         parser.feed(html_body)
-        extracted = parser.get_text()
+        extracted = clean_transcript_text(parser.get_text())
         return extracted[:MAX_SPEECH_TEXT_CHARS] if len(extracted) >= 80 else None
     except Exception:
         return None
@@ -1080,7 +1111,7 @@ async def _fetch_internet_archive_full_text(client: httpx.AsyncClient, url: str)
         raw = txt_resp.text[: MAX_SPEECH_TEXT_CHARS * 2]
         if chosen_name.casefold().endswith((".srt", ".vtt")):
             raw = _SRT_TIMECODE_RE.sub(" ", raw)
-        cleaned = re.sub(r"\s+", " ", raw).strip()
+        cleaned = clean_transcript_text(re.sub(r"\s+", " ", raw))
         return cleaned[:MAX_SPEECH_TEXT_CHARS] if len(cleaned) >= 80 else None
     except Exception:
         return None
@@ -1102,7 +1133,7 @@ async def fetch_speech_text(client: httpx.AsyncClient, url: str) -> str:
             "GET",
             current_url,
             follow_redirects=False,
-            headers={"User-Agent": "CivicBrief/2.0 (+https://localhost)"},
+            headers={"User-Agent": "CivicBrief/2.4 (+https://localhost)"},
         ) as resp:
             if resp.is_redirect:
                 location = resp.headers.get("location")
@@ -1122,10 +1153,11 @@ async def fetch_speech_text(client: httpx.AsyncClient, url: str) -> str:
 
         text = content.decode(encoding, errors="replace")
         if "text/plain" in ctype:
-            return text[:MAX_SPEECH_TEXT_CHARS]
+            cleaned_plain = clean_transcript_text(text)
+            return cleaned_plain[:MAX_SPEECH_TEXT_CHARS]
         parser = _ReadableHTMLParser()
         parser.feed(text)
-        extracted = parser.get_text()
+        extracted = clean_transcript_text(parser.get_text())
         if len(extracted) < 50:
             raise ValueError("Could not extract sufficient speech text from URL.")
         return extracted[:MAX_SPEECH_TEXT_CHARS]
@@ -1409,9 +1441,247 @@ async def _fetch_wikisource_speeches(
 
 
 _RSS_SPEECH_KW_RE = re.compile(
-    r"\b(speech|remarks|address|transcript|floor|keynote|essay|op-ed|statement|farewell|senate|house|congress)\b",
+    r"\b(speech|remarks|address|transcript|floor|keynote|essay|op-ed|statement|farewell|senate|house|congress|plan|act|bill|budget|policy)\b",
     re.IGNORECASE,
 )
+_GENERIC_GOV_PAGE_RE = re.compile(
+    r"^(?:calendar of business|states in the senate|p\s*t\s*r|senators|representatives|committees?|about|contact|biography|home|press releases|newsroom)$",
+    re.IGNORECASE,
+)
+_ANCHOR_RE = re.compile(
+    r'<a\b[^>]*\bhref=["\']([^"\'#]+)["\'][^>]*>([\s\S]{15,260}?)</a>',
+    re.IGNORECASE,
+)
+_GENERIC_CONGRESS_HOSTS = {
+    "www.senate.gov",
+    "senate.gov",
+    "www.house.gov",
+    "house.gov",
+    "www.congress.gov",
+    "congress.gov",
+    "clerk.house.gov",
+}
+
+
+def _clean_rss_description(raw_desc: str, title: str = "") -> str:
+    if not raw_desc:
+        return ""
+    txt = html.unescape(re.sub(r"<[^>]+>", " ", raw_desc))
+    txt = clean_transcript_text(" ".join(txt.split()))
+    if title and txt.casefold().startswith(title.casefold()):
+        rest = txt[len(title) :].lstrip(" -–—:·.")
+        if len(rest) >= 35:
+            txt = rest
+    return txt[:420]
+
+
+async def _scrape_member_press_releases(
+    client: httpx.AsyncClient,
+    base_url: str,
+    speaker: str,
+    topic: str | None,
+    limit: int = 4,
+) -> list[dict[str, Any]]:
+    """Directly scrape recent full-text press release / speech links from an official .senate.gov or .house.gov site."""
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").casefold()
+    if not host or host in _GENERIC_CONGRESS_HOSTS or not (host.endswith(".senate.gov") or host.endswith(".house.gov")):
+        return []
+    root_url = f"{parsed.scheme or 'https'}://{host}"
+    candidate_paths = ("/press-releases", "/news/press-releases", "/media/press-releases", "/newsroom/press-releases")
+    topic_cf = topic.casefold().strip() if topic else ""
+
+    for path in candidate_paths:
+        listing_url = f"{root_url}{path}"
+        try:
+            await _validate_public_url(listing_url)
+            resp = await client.get(
+                listing_url,
+                follow_redirects=True,
+                headers={"User-Agent": "CivicBrief/2.4 (non-partisan-civic-research)"},
+                timeout=4.5,
+            )
+            if resp.status_code >= 400:
+                continue
+            page_html = resp.text[:350_000]
+        except Exception:
+            continue
+
+        found: list[dict[str, Any]] = []
+        seen_u: set[str] = set()
+        for href, inner in _ANCHOR_RE.findall(page_html):
+            full_u = urljoin(listing_url, html.unescape(href).strip())
+            up = urlparse(full_u)
+            if (up.hostname or "").casefold() != host:
+                continue
+            upath = up.path.rstrip("/")
+            if upath == path or upath.count("/") < 2:
+                continue
+            if not any(seg in upath.casefold() for seg in ("press", "release", "news", "speech", "remarks", "record", "202")):
+                continue
+            if full_u in seen_u:
+                continue
+            label = clean_transcript_text(re.sub(r"<[^>]+>", " ", inner))
+            if len(label) < 28 or len(label) > 220 or _GENERIC_GOV_PAGE_RE.match(label):
+                continue
+            if topic_cf and topic_cf not in label.casefold():
+                continue
+            seen_u.add(full_u)
+            date_m = re.search(r"\b(20\d{2})[/\-](\d{1,2})(?:[/\-](\d{1,2}))?\b", full_u)
+            if date_m:
+                y, mo, dy = date_m.group(1), date_m.group(2).zfill(2), (date_m.group(3) or "01").zfill(2)
+                d_str = f"{y}-{mo}-{dy}" if date_m.group(3) else f"{y}-{mo}"
+            else:
+                d_str = "Unknown"
+            found.append(
+                {
+                    "title": label,
+                    "date": d_str,
+                    "venue_or_event": f"Official Congressional Press ({host})",
+                    "url": full_u,
+                    "summary_snippet": f"Official release from {host}: {label}",
+                    "source": "Official Congressional Site",
+                }
+            )
+            if len(found) >= limit:
+                break
+        if found:
+            return found
+    return []
+
+
+async def _fetch_official_gov_rss_speeches(
+    client: httpx.AsyncClient,
+    speaker: str,
+    topic: str | None,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Discover official .senate.gov, .house.gov, and .gov speeches, floor statements, and press releases."""
+    topic_part = f' "{topic.strip()}"' if topic else ""
+    query = f'"{speaker}"{topic_part} (site:senate.gov OR site:house.gov OR site:gov)'
+    params = {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"}
+    try:
+        resp = await client.get(
+            "https://news.google.com/rss/search",
+            params=params,
+            headers={"User-Agent": "CivicBrief/2.4"},
+            timeout=6.0,
+        )
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+    except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
+        return [], f"Official .gov RSS search unavailable ({type(exc).__name__})"
+
+    rss_items: list[dict[str, Any]] = []
+    member_hosts: list[str] = []
+    for item in root.findall(".//item")[:40]:
+        raw_title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        if not raw_title or not link:
+            continue
+        source_el = item.find("source")
+        venue = (source_el.text or "").strip() if source_el is not None else "Official .gov Record"
+        src_url = (source_el.attrib.get("url") or "").strip() if source_el is not None else ""
+        if src_url and (".senate.gov" in src_url.casefold() or ".house.gov" in src_url.casefold()):
+            if src_url not in member_hosts and _name_matches(speaker, f"{venue} {raw_title}"):
+                member_hosts.append(src_url)
+
+        title = raw_title
+        if venue and title.endswith(f" - {venue}"):
+            title = title[: -(len(venue) + 3)].strip()
+        if _GENERIC_GOV_PAGE_RE.match(title) or len(title) < 15:
+            continue
+        if not (_name_matches(speaker, title) or _name_matches(speaker, venue)):
+            continue
+
+        pub_raw = (item.findtext("pubDate") or "").strip()
+        date_str = "Unknown"
+        if pub_raw:
+            try:
+                date_str = parsedate_to_datetime(pub_raw).date().isoformat()
+            except Exception:
+                date_str = _normalize_date_str(pub_raw)
+        desc_clean = _clean_rss_description(item.findtext("description") or "", title)
+        snippet = desc_clean if len(desc_clean) >= 35 else f"{title} ({venue}, {date_str})."
+        rss_items.append(
+            {
+                "title": title,
+                "date": date_str,
+                "venue_or_event": venue or "Official .gov Press / Record",
+                "url": link,
+                "summary_snippet": snippet,
+                "source": "Official .gov Press",
+            }
+        )
+
+    rss_items.sort(key=lambda x: x["date"], reverse=True)
+
+    # Also scrape up to 4 direct, full-text pages from the member's official .senate.gov/.house.gov site!
+    direct_pages: list[dict[str, Any]] = []
+    if member_hosts:
+        direct_pages = await _scrape_member_press_releases(
+            client, member_hosts[0], speaker, topic, limit=min(4, limit)
+        )
+
+    return (direct_pages + rss_items)[:limit], None
+
+
+async def _fetch_bing_news_speeches(
+    client: httpx.AsyncClient,
+    speaker: str,
+    topic: str | None,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Fast keyless Bing News RSS search returning direct scrapeable article URLs and multi-sentence descriptions."""
+    topic_part = f' "{topic.strip()}"' if topic else ""
+    query = f'"{speaker}"{topic_part} (speech OR remarks OR "floor speech" OR statement OR address OR policy)'
+    params = {"q": query, "format": "rss"}
+    try:
+        resp = await client.get(
+            "https://www.bing.com/news/search",
+            params=params,
+            headers={"User-Agent": "CivicBrief/2.4"},
+            timeout=6.0,
+        )
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+    except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
+        return [], f"Bing News RSS unavailable ({type(exc).__name__})"
+
+    items: list[dict[str, Any]] = []
+    for item in root.findall(".//item")[:25]:
+        title = clean_transcript_text(item.findtext("title") or "")
+        raw_link = (item.findtext("link") or "").strip()
+        desc = _clean_rss_description(item.findtext("description") or "", title)
+        if not title or not raw_link:
+            continue
+        if not (_name_matches(speaker, title) or _name_matches(speaker, desc)):
+            continue
+        # Extract the real target URL from Bing's redirect wrapper so fetch_speech_text can scrape the full article.
+        qs = parse_qs(urlparse(raw_link).query)
+        real_url = (qs.get("url") or [raw_link])[0].strip()
+        venue = urlparse(real_url).hostname or "Public Press"
+        pub_raw = (item.findtext("pubDate") or "").strip()
+        date_str = "Unknown"
+        if pub_raw:
+            try:
+                date_str = parsedate_to_datetime(pub_raw).date().isoformat()
+            except Exception:
+                date_str = _normalize_date_str(pub_raw)
+        items.append(
+            {
+                "title": title,
+                "date": date_str,
+                "venue_or_event": venue.removeprefix("www."),
+                "url": real_url,
+                "summary_snippet": desc or f"{title} ({date_str}).",
+                "source": "Bing News RSS",
+            }
+        )
+        if len(items) >= limit:
+            break
+    items.sort(key=lambda x: x["date"], reverse=True)
+    return items[:limit], None
 
 
 async def _fetch_google_news_speeches(
@@ -1422,13 +1692,13 @@ async def _fetch_google_news_speeches(
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Fast (<1s), keyless Google News RSS search for recent public speeches, floor remarks, and transcripts."""
     topic_part = f' "{topic.strip()}"' if topic else ""
-    query = f'"{speaker}"{topic_part} (speech OR remarks OR "floor speech" OR address OR transcript OR essay)'
+    query = f'"{speaker}"{topic_part} (speech OR remarks OR "floor speech" OR address OR transcript OR essay OR interview)'
     params = {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"}
     try:
         resp = await client.get(
             "https://news.google.com/rss/search",
             params=params,
-            headers={"User-Agent": "CivicBrief/2.3"},
+            headers={"User-Agent": "CivicBrief/2.4"},
             timeout=6.0,
         )
         resp.raise_for_status()
@@ -1457,6 +1727,8 @@ async def _fetch_google_news_speeches(
                 date_str = parsedate_to_datetime(pub_raw).date().isoformat()
             except Exception:
                 date_str = _normalize_date_str(pub_raw)
+        desc_clean = _clean_rss_description(item.findtext("description") or "", title)
+        snippet = desc_clean if len(desc_clean) >= 35 else f"{title} ({venue}, {date_str})."
         is_direct_speech = 0 if _RSS_SPEECH_KW_RE.search(title) else 1
         prioritized.append(
             (
@@ -1466,7 +1738,7 @@ async def _fetch_google_news_speeches(
                     "date": date_str,
                     "venue_or_event": venue or "Public Speech / Press",
                     "url": link,
-                    "summary_snippet": f"{title} ({venue}, {date_str}).",
+                    "summary_snippet": snippet,
                     "source": "Google News RSS",
                 },
             )
@@ -1584,12 +1856,13 @@ async def fetch_official_speeches(
         tasks = [
             _fetch_govinfo_speeches(client, clean_speaker, topic, limit),
             _fetch_digital_democracy_speeches(client, clean_speaker, state, topic, limit),
-            _fetch_wikisource_speeches(client, clean_speaker, topic, min(limit, 5)),
-            _fetch_internet_archive_speeches(client, clean_speaker, topic, min(limit, 6)),
+            _fetch_official_gov_rss_speeches(client, clean_speaker, topic, min(limit, 8)),
+            _fetch_bing_news_speeches(client, clean_speaker, topic, min(limit, 6)),
+            _fetch_wikisource_speeches(client, clean_speaker, topic, min(limit, 4)),
+            _fetch_internet_archive_speeches(client, clean_speaker, topic, min(limit, 4)),
         ]
         if check_fr:
             tasks.append(_fetch_federal_register_speeches(client, clean_speaker, topic, min(limit, 4)))
-        # Headline/press fallback comes after full-text sources so full-text transcripts are prioritized.
         tasks.append(_fetch_google_news_speeches(client, clean_speaker, topic, limit))
 
         results = await asyncio.gather(*tasks)
@@ -1617,16 +1890,16 @@ async def fetch_official_speeches(
                 speeches.append(item)
 
         return {
-            "speeches": speeches[:limit],
+            "speeches": speeches[: max(limit, 12)],
             "sources_used": sources_used,
             "errors": errors,
         }
 
     result, _ = await cache.get_or_compute(
-        "speech_api:v5",
+        "speech_api:v6",
         cache_key,
         RECORDS_TTL_SECONDS,
         _load,
         should_cache=lambda v: bool(v.get("speeches")),
     )
-    return result
+    return {**result, "speeches": (result.get("speeches") or [])[:limit]}
