@@ -229,6 +229,79 @@ def _extract_keyword_patterns(text: str, max_issues: int = 5) -> list[str]:
     return [line for _, line in found[:max_issues]]
 
 
+def _coerce_summary_payload(raw: dict[str, Any], schema: type[Any]) -> dict[str, Any]:
+    """Normalize minor LLM JSON quirks (null lists, unknown enum values) before Pydantic validation."""
+    data = dict(raw)
+    valid_kinds = {"verifiable_fact_claim", "policy_proposal", "opinion_or_rhetoric"}
+    valid_src_types = {"official_record", "news", "speech_or_statement", "web"}
+
+    for list_field in (
+        "keyword_patterns",
+        "current_event_views",
+        "main_themes",
+        "policy_proposals",
+        "evolution_or_consistency",
+        "omissions_and_caveats",
+    ):
+        val = data.get(list_field)
+        if val is None:
+            data[list_field] = []
+        elif isinstance(val, str):
+            data[list_field] = [val] if val.strip() else []
+        elif isinstance(val, list):
+            data[list_field] = [str(x).strip() for x in val if x is not None and str(x).strip()]
+
+    raw_claims = data.get("claims_and_quotes")
+    norm_claims: list[dict[str, Any]] = []
+    if isinstance(raw_claims, list):
+        for item in raw_claims:
+            if isinstance(item, str) and item.strip():
+                norm_claims.append({"claim": item.strip(), "kind": "verifiable_fact_claim"})
+            elif isinstance(item, dict) and item.get("claim"):
+                kind = str(item.get("kind") or "verifiable_fact_claim").strip()
+                if kind not in valid_kinds:
+                    kind = "policy_proposal" if "polic" in kind or "propos" in kind else (
+                        "opinion_or_rhetoric" if "opin" in kind or "rhet" in kind else "verifiable_fact_claim"
+                    )
+                norm_claims.append(
+                    {
+                        "claim": str(item["claim"]),
+                        "kind": kind,
+                        "quote": str(item["quote"]) if item.get("quote") else None,
+                        "verification_context": str(item["verification_context"]) if item.get("verification_context") else None,
+                        "source_url": str(item["source_url"]) if item.get("source_url") else None,
+                    }
+                )
+    data["claims_and_quotes"] = norm_claims
+
+    raw_sources = data.get("sources")
+    norm_sources: list[dict[str, Any]] = []
+    if isinstance(raw_sources, list):
+        for s in raw_sources:
+            if isinstance(s, dict) and (s.get("title") or s.get("url")):
+                stype = str(s.get("source_type") or "speech_or_statement").strip()
+                if stype not in valid_src_types:
+                    stype = "news" if "news" in stype or "article" in stype else "speech_or_statement"
+                norm_sources.append(
+                    {
+                        "title": str(s.get("title") or "Source"),
+                        "url": str(s.get("url") or ""),
+                        "date": str(s["date"]) if s.get("date") else None,
+                        "source_type": stype,
+                    }
+                )
+    data["sources"] = norm_sources
+
+    if schema is BroadSpeechSummary:
+        if not data.get("speaker"):
+            data["speaker"] = "Politician"
+        if data.get("speeches_covered") is None:
+            data["speeches_covered"] = []
+    if not data.get("overview"):
+        data["overview"] = "Summary generated from retrieved speech records."
+    return data
+
+
 class ServiceError(Exception):
     """Domain error carrying an HTTP-compatible status code and user-safe message."""
 
@@ -451,7 +524,30 @@ class CivicService:
         models = [primary_model]
         if "llama-3.1-8b-instant" not in models:
             models.append("llama-3.1-8b-instant")
-        schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
+
+        if schema is BroadSpeechSummary:
+            template = (
+                '{"speaker": "string", "overview": "1-2 cohesive paragraphs stating their actual views", '
+                '"keyword_patterns": ["Issue — recurring keywords/phrases and framing"], '
+                '"current_event_views": ["YYYY-MM-DD: stance on current event"], '
+                '"main_themes": ["string"], "policy_proposals": ["string"], '
+                '"evolution_or_consistency": ["string"], '
+                '"claims_and_quotes": [{"claim": "string", "kind": "verifiable_fact_claim|policy_proposal|opinion_or_rhetoric", "quote": "string or null"}], '
+                '"omissions_and_caveats": ["string"], '
+                '"sources": [{"title": "string", "url": "string", "date": "YYYY-MM-DD or null", "source_type": "speech_or_statement"}]}'
+            )
+        else:
+            template = (
+                '{"speaker": "string or null", "title": "string or null", "date": "string or null", '
+                '"overview": "4-6 sentence cohesive paragraph stating their actual views", '
+                '"keyword_patterns": ["Issue — recurring keywords/phrases and framing"], '
+                '"current_event_views": ["stance on current event"], '
+                '"main_themes": ["string"], "policy_proposals": ["string"], '
+                '"claims_and_quotes": [{"claim": "string", "kind": "verifiable_fact_claim|policy_proposal|opinion_or_rhetoric", "quote": "string or null"}], '
+                '"omissions_and_caveats": ["string"], '
+                '"sources": [{"title": "string", "url": "string", "date": "YYYY-MM-DD or null", "source_type": "speech_or_statement"}]}'
+            )
+
         fence_re = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
         for model in models:
@@ -473,19 +569,21 @@ class CivicService:
                                     "You are a strictly neutral, non-partisan civic analyst. "
                                     "Focus on identifying patterns in recurring keywords, phrases, and framing "
                                     "the politician uses on specific issues, and write cohesive prose paragraphs "
-                                    "directly stating their views. Return valid JSON matching this schema exactly:\n"
-                                    f"{schema_json}"
+                                    "directly stating their views. Return ONLY valid JSON matching this shape:\n"
+                                    f"{template}"
                                 ),
                             },
                             {"role": "user", "content": prompt},
                         ],
                     },
-                    timeout=20.0,
+                    timeout=18.0,
                 )
                 resp.raise_for_status()
                 raw = (resp.json()["choices"][0]["message"]["content"] or "").strip()
                 cleaned = fence_re.sub("", raw).strip()
-                return schema.model_validate_json(cleaned)
+                parsed_dict = json.loads(cleaned)
+                if isinstance(parsed_dict, dict):
+                    return schema.model_validate(_coerce_summary_payload(parsed_dict, schema))
             except Exception:
                 continue
         return None
@@ -727,7 +825,9 @@ class CivicService:
 
             if self.engine is not None:
                 try:
-                    summary = await self.engine.summarize_speech(q, speech_text)
+                    summary = await asyncio.wait_for(
+                        self.engine.summarize_speech(q, speech_text), timeout=25.0
+                    )
                     return {
                         "summary": summary.model_dump(),
                         "char_count": len(speech_text),
@@ -1093,12 +1193,15 @@ class CivicService:
 
             if self.engine is not None:
                 try:
-                    summary = await self.engine.summarize_all_speeches(
-                        q.speaker,
-                        speeches,
-                        transcripts=transcripts,
-                        topic=q.topic,
-                        verify_claims=q.verify_claims,
+                    summary = await asyncio.wait_for(
+                        self.engine.summarize_all_speeches(
+                            q.speaker,
+                            speeches,
+                            transcripts=transcripts,
+                            topic=q.topic,
+                            verify_claims=q.verify_claims,
+                        ),
+                        timeout=25.0,
                     )
                     return {
                         "summary": summary.model_dump(),
