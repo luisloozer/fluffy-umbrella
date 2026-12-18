@@ -34,7 +34,7 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_runtime(runtime_version: str = "2026-12-18-v10") -> tuple[AsyncLoopRunner, CivicService]:
+def get_runtime(runtime_version: str = "2026-12-18-v12") -> tuple[AsyncLoopRunner, CivicService]:
     runner = AsyncLoopRunner()
     service = CivicService()
     runner.run(service.startup())
@@ -212,6 +212,7 @@ with st.sidebar:
         f"- FEC / Congress / OpenStates: "
         f"{'✅' if (status['fec_configured'] or status['congress_configured'] or status['openstates_configured']) else '⚠️ Optional keys unset'}\n"
         f"- GovInfo: {'✅' if status['govinfo_configured'] else '⚠️ Optional `GOVINFO_API_KEY` unset'}\n"
+        f"- Digital Democracy: {'✅' if status.get('digital_democracy_configured') else '⚠️ Optional `DIGITAL_DEMOCRACY_API_KEY` unset'}\n"
         f"- Translation: {trans_label}"
     )
 
