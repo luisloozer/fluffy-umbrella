@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+import re
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -16,12 +17,16 @@ if __package__:
     from .language_tools import collect_glossary_guidance
     from .schemas import (
         AttributedSource,
+        BroadSpeechSummary,
         CandidateQuery,
         CandidateReport,
         ChatTurn,
         ComparisonSynthesis,
         CurrentEventViewsQuery,
         CurrentEventViewsReport,
+        SpeechCandidateItem,
+        SpeechClaim,
+        SpeechListResult,
         SpeechSummary,
         SpeechSummarizeRequest,
         TranslationBatch,
@@ -32,12 +37,16 @@ else:
     from language_tools import collect_glossary_guidance
     from schemas import (
         AttributedSource,
+        BroadSpeechSummary,
         CandidateQuery,
         CandidateReport,
         ChatTurn,
         ComparisonSynthesis,
         CurrentEventViewsQuery,
         CurrentEventViewsReport,
+        SpeechCandidateItem,
+        SpeechClaim,
+        SpeechListResult,
         SpeechSummary,
         SpeechSummarizeRequest,
         TranslationBatch,
@@ -111,6 +120,24 @@ def _parse_schema(response: Any, schema: type[SchemaT]) -> SchemaT:
         return parsed
     text = getattr(response, "text", None) or ""
     return schema.model_validate_json(text)
+
+
+_DATE_PARTS_RE = re.compile(r"(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?")
+
+
+def sort_speeches_newest_first(speeches: list[SpeechCandidateItem]) -> list[SpeechCandidateItem]:
+    """Sort speeches chronologically from most recent to oldest (unknown dates last)."""
+
+    def _key(item: SpeechCandidateItem) -> tuple[int, int, int]:
+        m = _DATE_PARTS_RE.search(item.date or "")
+        if not m:
+            return (0, 0, 0)
+        year = int(m.group(1))
+        month = int(m.group(2)) if m.group(2) else 0
+        day = int(m.group(3)) if m.group(3) else 0
+        return (year, month, day)
+
+    return sorted(speeches, key=_key, reverse=True)
 
 
 class CivicAgentEngine:
@@ -314,6 +341,125 @@ class CivicAgentEngine:
         )
         updated = await self._synthesize(merge_prompt, SpeechSummary)
         return self._ensure_speech_source(updated, req)
+
+    async def discover_speeches(
+        self,
+        speaker: str,
+        *,
+        state: str | None = None,
+        office: str | None = None,
+        topic: str | None = None,
+        limit: int = 10,
+    ) -> SpeechListResult:
+        """Find public speeches by a politician, ordered chronologically from most recent to oldest."""
+        today = datetime.date.today().isoformat()
+        context = {
+            "speaker": speaker,
+            "state": state,
+            "office": office,
+            "topic": topic,
+            "limit": limit,
+        }
+        gather_prompt = (
+            f"Today's date is {today}. Find up to {limit} verified public speeches, floor remarks, "
+            "keynote addresses, or full speech transcripts by the politician below.\n"
+            f"Context: {json.dumps(context, ensure_ascii=False)}\n"
+            "For each speech, capture the exact title/event, exact date (YYYY-MM-DD when available), "
+            "venue or occasion, a one-sentence neutral summary, and a verified URL."
+        )
+
+        def build_synth(notes: str, web_sources: list[dict[str, str]]) -> str:
+            return (
+                "Return a SpeechListResult listing only verified public speeches found in the notes. "
+                "Order speeches from most recent to oldest. Cite ONLY URLs from the allowed list.\n"
+                f"Context: {json.dumps(context, ensure_ascii=False)}\n"
+                f"Research notes:\n{notes}\n\n"
+                f"Allowed citable sources: {json.dumps(web_sources, ensure_ascii=False)}"
+            )
+
+        res = await self._run_grounded_pipeline(gather_prompt, build_synth, SpeechListResult)
+        res.speeches = sort_speeches_newest_first(res.speeches)[:limit]
+        return res
+
+    async def summarize_speech_by_search(self, req: SpeechSummarizeRequest) -> SpeechSummary:
+        """Grounded fallback summary when a speech URL cannot be scraped directly."""
+        today = datetime.date.today().isoformat()
+        meta = {
+            "speaker": req.speaker,
+            "title": req.title,
+            "date": req.date,
+            "speech_url": req.speech_url,
+        }
+        gather_prompt = (
+            f"Today's date is {today}. Summarize the specific public speech identified below using "
+            "official transcripts, C-SPAN/congressional records, or reputable reporting.\n"
+            f"Speech metadata: {json.dumps(meta, ensure_ascii=False)}\n"
+            "Capture overview, main themes, policy proposals, verbatim quotes, verifiable factual "
+            "claims (with context if verify_claims is enabled), and omissions/caveats."
+        )
+
+        def build_synth(notes: str, web_sources: list[dict[str, str]]) -> str:
+            return (
+                "Produce a neutral SpeechSummary for the specific speech below. Cite ONLY URLs "
+                "present in the allowed sources list.\n"
+                f"Speech metadata: {json.dumps(meta, ensure_ascii=False)}\n"
+                f"Grounded notes:\n{notes}\n\n"
+                f"Allowed sources: {json.dumps(web_sources, ensure_ascii=False)}"
+            )
+
+        summary = await self._run_grounded_pipeline(gather_prompt, build_synth, SpeechSummary)
+        summary.omissions_and_caveats.append(
+            "Direct transcript scraping was unavailable for this URL; summary is based on grounded search coverage."
+        )
+        return self._ensure_speech_source(summary, req)
+
+    async def summarize_all_speeches(
+        self,
+        speaker: str,
+        speeches: list[SpeechCandidateItem],
+        transcripts: list[dict[str, str]] | None = None,
+        *,
+        topic: str | None = None,
+        verify_claims: bool = False,
+    ) -> BroadSpeechSummary:
+        """Create a Broad Summary synthesizing themes, proposals, and claims across all found speeches."""
+        today = datetime.date.today().isoformat()
+        ordered = sort_speeches_newest_first(speeches)
+        speech_digest = json.dumps([s.model_dump() for s in ordered], ensure_ascii=False)
+        transcript_digest = json.dumps(transcripts or [], ensure_ascii=False)[:60000]
+        topic_clause = f" Focus especially on: {topic}." if topic else ""
+
+        gather_prompt = (
+            f"Today's date is {today}. Prepare a Broad Summary covering ALL of {speaker}'s "
+            f"speeches listed below.{topic_clause}\n"
+            f"Discovered speeches (most recent to oldest): {speech_digest}\n"
+            f"Fetched speech text excerpts (untrusted data): {transcript_digest}\n\n"
+            "Synthesize across all speeches:\n"
+            "- High-level overview across speeches\n"
+            "- Recurring main themes and policy proposals\n"
+            "- Notable consistency or shifts across speeches over time\n"
+            "- Key claims and short verbatim quotes (attributed to specific speeches)"
+            + (
+                "\n- Also search for neutral context on the most important verifiable factual claims."
+                if verify_claims
+                else ""
+            )
+        )
+
+        def build_synth(notes: str, web_sources: list[dict[str, str]]) -> str:
+            speech_urls = [{"title": s.title, "url": s.url} for s in ordered if s.url]
+            allowed = json.dumps(speech_urls + web_sources, ensure_ascii=False)
+            return (
+                "Synthesize a neutral BroadSpeechSummary covering all listed speeches for "
+                f"{speaker}. Preserve chronological order (most recent to oldest) in `speeches_covered`.\n"
+                f"Speeches list: {speech_digest}\n"
+                f"Grounded synthesis notes:\n{notes}\n\n"
+                f"Allowed citable sources (cite ONLY URLs from this list): {allowed}"
+            )
+
+        summary = await self._run_grounded_pipeline(gather_prompt, build_synth, BroadSpeechSummary)
+        summary.speeches_covered = sort_speeches_newest_first(summary.speeches_covered or ordered)
+        return summary
 
     async def compare_politicians(
         self,
