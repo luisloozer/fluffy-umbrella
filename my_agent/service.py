@@ -101,7 +101,10 @@ def _describe_exception(exc: Exception) -> str:
     if code in (401, 403):
         return f"Gemini API authentication/permission failed (HTTP {code})"
     if code == 404:
-        return "configured Gemini model was not found (HTTP 404)"
+        return (
+            "configured Gemini model was not found (HTTP 404) — check GEMINI_MODEL "
+            "(recommended: gemini-3.8-flash)"
+        )
     if code == 400:
         return "Gemini API rejected the request (HTTP 400)"
     if isinstance(code, int) and code >= 500:
@@ -209,9 +212,14 @@ class CivicService:
 
     def health(self) -> dict[str, Any]:
         provider = self._translate_provider()
+        model_name = (
+            self.engine.search_model
+            if self.engine is not None
+            else get_secret("GEMINI_MODEL", "gemini-3.8-flash")
+        )
         return {
             "status": "ok",
-            "model": get_secret("GEMINI_MODEL", "gemini-flash-latest"),
+            "model": model_name,
             "gemini_configured": self.engine is not None,
             "civic_api_configured": bool(get_secret("CIVIC_API_KEY")),
             "fec_configured": bool(get_secret("FEC_API_KEY")),
