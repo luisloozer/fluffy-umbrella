@@ -199,6 +199,36 @@ def _compose_views_paragraph(speaker: str | None, sentences: list[str], fallback
     return f"No full-text speech or essay passages were available to summarize {who}'s views."
 
 
+_ISSUE_BUCKETS: dict[str, tuple[str, ...]] = {
+    "Economy & Jobs": ("economy", "jobs", "inflation", "workers", "wages", "small business", "growth", "tariff", "tariffs", "prices"),
+    "Healthcare": ("healthcare", "health care", "medicare", "medicaid", "prescription", "drug", "hospitals", "insurance"),
+    "Taxes & Budget": ("tax", "taxes", "budget", "deficit", "spending", "funding", "billion", "million", "appropriation"),
+    "Climate & Energy": ("climate", "energy", "clean", "emissions", "grid", "oil", "gas", "renewable", "solar"),
+    "Immigration & Border": ("immigration", "border", "asylum", "migrants", "citizenship", "visa", "security"),
+    "Democracy & Rights": ("democracy", "voting", "rights", "constitution", "freedom", "court", "justice", "equality"),
+    "Education & Families": ("education", "schools", "students", "teachers", "families", "childcare", "college"),
+    "Foreign Policy & Security": ("defense", "military", "veterans", "ukraine", "israel", "china", "nato", "foreign", "allies"),
+}
+
+
+def _extract_keyword_patterns(text: str, max_issues: int = 5) -> list[str]:
+    """Identify recurring keywords grouped by policy issue from speech text."""
+    low = text.casefold()
+    if not low.strip():
+        return []
+    found: list[tuple[int, str]] = []
+    for issue, kws in _ISSUE_BUCKETS.items():
+        counts = [(kw, len(re.findall(rf"\b{re.escape(kw)}\b", low))) for kw in kws]
+        hits = [(kw, c) for kw, c in counts if c > 0]
+        if hits:
+            hits.sort(key=lambda x: x[1], reverse=True)
+            total = sum(c for _, c in hits)
+            top_words = ", ".join(f"'{kw}' ({c}x)" for kw, c in hits[:4])
+            found.append((total, f"{issue} — recurring terms: {top_words}"))
+    found.sort(key=lambda x: x[0], reverse=True)
+    return [line for _, line in found[:max_issues]]
+
+
 class ServiceError(Exception):
     """Domain error carrying an HTTP-compatible status code and user-safe message."""
 
@@ -413,41 +443,52 @@ class CivicService:
     async def _groq_summarize_schema(
         self, prompt: str, schema: type[Any]
     ) -> Any | None:
-        """Backup LLM summarization via Groq free-tier API when GROQ_API_KEY is set."""
+        """Fast primary/backup LLM summarization via Groq API (llama-3.3-70b-versatile -> llama-3.1-8b-instant)."""
         api_key = get_secret("GROQ_API_KEY")
         if not api_key or self.http is None:
             return None
-        model = get_secret("GROQ_MODEL", "llama-3.3-70b-versatile")
+        primary_model = get_secret("GROQ_MODEL", "llama-3.3-70b-versatile")
+        models = [primary_model]
+        if "llama-3.1-8b-instant" not in models:
+            models.append("llama-3.1-8b-instant")
         schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
-        try:
-            resp = await self.http.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "temperature": 0.1,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": (
-                                "You are a strictly neutral, non-partisan civic analyst. "
-                                "Return valid JSON matching this schema exactly:\n"
-                                f"{schema_json}"
-                            ),
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                },
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            return schema.model_validate_json(content)
-        except Exception:
-            return None
+        fence_re = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+        for model in models:
+            try:
+                resp = await self.http.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model,
+                        "temperature": 0.1,
+                        "response_format": {"type": "json_object"},
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You are a strictly neutral, non-partisan civic analyst. "
+                                    "Focus on identifying patterns in recurring keywords, phrases, and framing "
+                                    "the politician uses on specific issues, and write cohesive prose paragraphs "
+                                    "directly stating their views. Return valid JSON matching this schema exactly:\n"
+                                    f"{schema_json}"
+                                ),
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                    },
+                    timeout=20.0,
+                )
+                resp.raise_for_status()
+                raw = (resp.json()["choices"][0]["message"]["content"] or "").strip()
+                cleaned = fence_re.sub("", raw).strip()
+                return schema.model_validate_json(cleaned)
+            except Exception:
+                continue
+        return None
 
     async def _hf_summarize_text(self, text: str) -> str | None:
         """Backup abstractive paragraph summarization via Hugging Face Inference (BART) when HF_TOKEN is set."""
@@ -516,6 +557,7 @@ class CivicService:
             title=q.title,
             date=q.date,
             overview=overview,
+            keyword_patterns=_extract_keyword_patterns(speech_text),
             current_event_views=sentences[:4],
             main_themes=[s[:140] for s in sentences[:4]],
             policy_proposals=[c.claim for c in claims if c.kind == "policy_proposal"][:4],
@@ -588,6 +630,7 @@ class CivicService:
             speaker=q.speaker,
             overview=overview,
             speeches_covered=ordered,
+            keyword_patterns=_extract_keyword_patterns(combined_text),
             current_event_views=sentences[:4] or [f"{s.date}: {s.title}" for s in ordered[:4]],
             main_themes=[s.title for s in ordered[:6]],
             policy_proposals=[c.claim for c in claims if c.kind == "policy_proposal"][:4],
@@ -622,23 +665,26 @@ class CivicService:
             async def _compute_fallback() -> dict[str, Any]:
                 summary: SpeechSummary | None = None
                 gemini_err: str | None = None
-                if self.engine is not None:
+                groq_prompt = (
+                    f"Summarize the public speech or essay by {q.speaker or 'the speaker'} "
+                    f"titled '{q.title or 'Speech'}' ({q.date or 'Unknown'}, URL: {q.speech_url or 'N/A'}). "
+                    "Write `overview` as a full 4-6 sentence paragraph stating their actual views and arguments. "
+                    "Focus on `keyword_patterns` (patterns in recurring keywords/phrases they use regarding specific issues), "
+                    "`claims_and_quotes` (main claims), and `current_event_views`."
+                )
+                if get_secret("GROQ_API_KEY") and not q.verify_claims:
+                    summary = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
+                if summary is None and self.engine is not None:
                     try:
                         summary = await self.engine.summarize_speech_by_search(q)
                     except Exception as exc:
                         gemini_err = _describe_exception(exc)
-                if summary is None:
-                    groq_prompt = (
-                        f"Summarize the public speech or essay by {q.speaker or 'the speaker'} "
-                        f"titled '{q.title or 'Speech'}' ({q.date or 'Unknown'}, URL: {q.speech_url or 'N/A'}). "
-                        "Write `overview` as a full 4-6 sentence paragraph stating their actual views and arguments, "
-                        "and extract `claims_and_quotes` and `current_event_views`."
-                    )
+                if summary is None and get_secret("GROQ_API_KEY"):
                     summary = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
                 if summary is None:
                     raise ServiceError(
                         502,
-                        f"Speech summarization failed ({gemini_err or 'Gemini API not configured'}).",
+                        f"Speech summarization failed ({gemini_err or 'No AI summarizer available'}).",
                     )
                 return {
                     "summary": summary.model_dump(),
@@ -648,7 +694,7 @@ class CivicService:
                 }
 
             data, cached = await self.cache.get_or_compute(
-                "speech:v2", cache_key, self.default_ttl, _compute_fallback
+                "speech:v3", cache_key, self.default_ttl, _compute_fallback
             )
             return {**data, "cached": cached}
 
@@ -658,44 +704,57 @@ class CivicService:
 
         async def _compute() -> dict[str, Any]:
             gemini_err: str | None = None
-            prefer_groq = bool(get_secret("GROQ_API_KEY")) and (
-                self.engine is None or not self.engine.has_healthy_model()
+            groq_prompt = (
+                f"Summarize this speech/essay by {q.speaker or 'the speaker'} "
+                f"(title: {q.title or 'Speech'}, date: {q.date or 'Unknown'}). "
+                "Write `overview` as a cohesive 4-6 sentence paragraph directly explaining their views and arguments. "
+                "Focus heavily on `keyword_patterns`: identify patterns in recurring keywords, phrases, and framing "
+                "the speaker uses regarding specific issues (e.g., 'Issue — recurring words/phrases and framing'). "
+                "Extract `claims_and_quotes` (main claims & quotes) and `current_event_views`.\n\n"
+                f"{speech_text[:24000]}"
             )
-            if self.engine is not None and not prefer_groq:
+
+            # Default to Groq first for fast summarization when GROQ_API_KEY is configured (unless claim verification needs Gemini Search).
+            if get_secret("GROQ_API_KEY") and not q.verify_claims:
+                groq_res = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
+                if groq_res is not None:
+                    return {
+                        "summary": groq_res.model_dump(),
+                        "char_count": len(speech_text),
+                        "verified_claims": q.verify_claims,
+                        "provider": "groq",
+                    }
+
+            if self.engine is not None:
                 try:
                     summary = await self.engine.summarize_speech(q, speech_text)
                     return {
                         "summary": summary.model_dump(),
                         "char_count": len(speech_text),
                         "verified_claims": q.verify_claims,
+                        "provider": "gemini",
                     }
                 except Exception as exc:
                     gemini_err = _describe_exception(exc)
 
-            groq_prompt = (
-                f"Summarize this speech/essay by {q.speaker or 'the speaker'} "
-                f"(title: {q.title or 'Speech'}, date: {q.date or 'Unknown'}). "
-                "Write `overview` as a cohesive 4-6 sentence paragraph directly explaining their views and arguments. "
-                "Extract `claims_and_quotes` (main claims & quotes) and `current_event_views`.\n\n"
-                f"{speech_text[:24000]}"
-            )
-            groq_res = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
-            if groq_res is not None:
-                if gemini_err:
-                    groq_res.omissions_and_caveats.append(
-                        f"Summarized using backup Groq API after Gemini error ({gemini_err})."
-                    )
-                return {
-                    "summary": groq_res.model_dump(),
-                    "char_count": len(speech_text),
-                    "verified_claims": q.verify_claims,
-                    "backup_provider": "groq",
-                }
+            if get_secret("GROQ_API_KEY"):
+                groq_res = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
+                if groq_res is not None:
+                    if gemini_err:
+                        groq_res.omissions_and_caveats.append(
+                            f"Summarized using Groq API after Gemini error ({gemini_err})."
+                        )
+                    return {
+                        "summary": groq_res.model_dump(),
+                        "char_count": len(speech_text),
+                        "verified_claims": q.verify_claims,
+                        "provider": "groq",
+                    }
 
             hf_para = await self._hf_summarize_text(speech_text)
             note = (
                 f"Summarized from transcript via {'Hugging Face BART' if hf_para else 'extractive transcript analyzer'} "
-                f"because primary AI was unavailable ({gemini_err or 'Gemini not configured'})."
+                f"because primary AI was unavailable ({gemini_err or 'AI not configured'})."
             )
             ext = self._extractive_speech_summary(
                 q, speech_text, provider_note=note, hf_paragraph=hf_para
@@ -709,7 +768,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech:v2",
+            "speech:v3",
             cache_key,
             self.default_ttl,
             _compute,
@@ -759,15 +818,13 @@ class CivicService:
             ai_task = asyncio.create_task(_run_ai_search())
             api_res = await api_task
             api_count = len(api_res.get("speeches") or [])
-            if api_count >= 4:
-                # We already have plenty of fast, dated speeches; cap extra wait for Gemini search.
-                try:
-                    ai_res, ai_err = await asyncio.wait_for(ai_task, timeout=6.0)
-                except asyncio.TimeoutError:
-                    ai_task.cancel()
-                    ai_res, ai_err = None, None
-            else:
-                ai_res, ai_err = await ai_task
+            ai_wait = 5.0 if api_count >= 4 else 12.0
+            try:
+                ai_res, ai_err = await asyncio.wait_for(ai_task, timeout=ai_wait)
+            except asyncio.TimeoutError:
+                ai_task.cancel()
+                ai_res = None
+                ai_err = None if api_count > 0 else "Gemini search timed out"
 
             merged: list[SpeechCandidateItem] = []
             seen_urls: set[str] = set()
@@ -1006,11 +1063,35 @@ class CivicService:
             fetched = await asyncio.gather(*(_fetch_one(s) for s in speeches[:3]))
             transcripts = [f for f in fetched if f is not None]
             gemini_err: str | None = None
-            prefer_groq = bool(get_secret("GROQ_API_KEY")) and (
-                self.engine is None or not self.engine.has_healthy_model()
+            ordered = sort_speeches_newest_first(speeches)
+            groq_prompt = (
+                f"Create a BroadSpeechSummary for {q.speaker} across these speeches and essays.\n"
+                "1. Write `overview` as a full, cohesive 1-2 paragraph prose summary directly stating "
+                f"{q.speaker}'s actual views, policy positions, and arguments on current events.\n"
+                "2. Focus heavily on `keyword_patterns`: identify clear patterns in recurring keywords, "
+                f"phrases, and rhetorical framing {q.speaker} uses regarding specific issues "
+                "(format each bullet as 'Issue — recurring keywords/phrases and how they frame it').\n"
+                "3. Populate `claims_and_quotes` with main claims and `current_event_views` with dated positions.\n"
+                f"Speeches: {json.dumps([s.model_dump() for s in ordered], ensure_ascii=False)}\n"
+                f"Transcript excerpts: {json.dumps(transcripts, ensure_ascii=False)[:18000]}"
             )
 
-            if self.engine is not None and not prefer_groq:
+            # Default to Groq first for fast summarization when GROQ_API_KEY is configured (unless claim verification needs Gemini Search).
+            if get_secret("GROQ_API_KEY") and not q.verify_claims:
+                groq_res = await self._groq_summarize_schema(groq_prompt, BroadSpeechSummary)
+                if groq_res is not None:
+                    groq_res.speeches_covered = sort_speeches_newest_first(
+                        groq_res.speeches_covered or ordered
+                    )
+                    return {
+                        "summary": groq_res.model_dump(),
+                        "speeches_count": len(speeches),
+                        "transcripts_fetched": len(transcripts),
+                        "verified_claims": q.verify_claims,
+                        "provider": "groq",
+                    }
+
+            if self.engine is not None:
                 try:
                     summary = await self.engine.summarize_all_speeches(
                         q.speaker,
@@ -1024,43 +1105,35 @@ class CivicService:
                         "speeches_count": len(speeches),
                         "transcripts_fetched": len(transcripts),
                         "verified_claims": q.verify_claims,
+                        "provider": "gemini",
                     }
                 except Exception as exc:
                     gemini_err = _describe_exception(exc)
 
-            # Backup 1: Groq free-tier API if configured
-            ordered = sort_speeches_newest_first(speeches)
-            groq_prompt = (
-                f"Create a BroadSpeechSummary for {q.speaker} across these speeches/essays.\n"
-                "Write `overview` as a full 1-2 paragraph prose summary directly stating "
-                f"{q.speaker}'s actual views and arguments on policy and current events.\n"
-                "Populate `claims_and_quotes` with main claims and `current_event_views` with dated positions.\n"
-                f"Speeches: {json.dumps([s.model_dump() for s in ordered], ensure_ascii=False)}\n"
-                f"Transcript excerpts: {json.dumps(transcripts, ensure_ascii=False)[:18000]}"
-            )
-            groq_res = await self._groq_summarize_schema(groq_prompt, BroadSpeechSummary)
-            if groq_res is not None:
-                groq_res.speeches_covered = sort_speeches_newest_first(
-                    groq_res.speeches_covered or ordered
-                )
-                if gemini_err:
-                    groq_res.omissions_and_caveats.append(
-                        f"Synthesized via backup Groq API after Gemini error ({gemini_err})."
+            if get_secret("GROQ_API_KEY"):
+                groq_res = await self._groq_summarize_schema(groq_prompt, BroadSpeechSummary)
+                if groq_res is not None:
+                    groq_res.speeches_covered = sort_speeches_newest_first(
+                        groq_res.speeches_covered or ordered
                     )
-                return {
-                    "summary": groq_res.model_dump(),
-                    "speeches_count": len(speeches),
-                    "transcripts_fetched": len(transcripts),
-                    "verified_claims": q.verify_claims,
-                    "backup_provider": "groq",
-                }
+                    if gemini_err:
+                        groq_res.omissions_and_caveats.append(
+                            f"Synthesized via Groq API after Gemini error ({gemini_err})."
+                        )
+                    return {
+                        "summary": groq_res.model_dump(),
+                        "speeches_count": len(speeches),
+                        "transcripts_fetched": len(transcripts),
+                        "verified_claims": q.verify_claims,
+                        "provider": "groq",
+                    }
 
-            # Backup 2: Hugging Face BART if HF_TOKEN is set and transcripts exist, else local extractive paragraph
+            # Backup: Hugging Face BART if HF_TOKEN is set and transcripts exist, else local extractive paragraph
             combined_for_hf = "\n".join(t.get("excerpt") or "" for t in transcripts)
             hf_para = await self._hf_summarize_text(combined_for_hf) if combined_for_hf else None
             note = (
                 f"Generated via {'Hugging Face BART' if hf_para else 'extractive transcript summarizer'} "
-                f"because primary AI was unavailable ({gemini_err or 'Gemini not configured'})."
+                f"because primary AI was unavailable ({gemini_err or 'AI not configured'})."
             )
             ext = self._extractive_broad_summary(
                 q, speeches, transcripts, provider_note=note, hf_paragraph=hf_para
@@ -1075,7 +1148,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech_broad:v3",
+            "speech_broad:v4",
             cache_key,
             self.default_ttl,
             _compute,
