@@ -733,6 +733,97 @@ async def _fetch_district_officials(
     return cong_reps + os_reps, fec_cands
 
 
+async def fetch_state_candidates(
+    client: httpx.AsyncClient,
+    cache: CacheStore,
+    state: str,
+) -> dict[str, Any]:
+    """Fetch federal candidates, congressional delegation, and state legislators for a state."""
+    st = state.strip().upper()
+    if st not in STATE_FIPS:
+        return {"state": st, "state_name": st, "candidates": [], "sources_used": []}
+
+    cycle = datetime.date.today().year
+    if cycle % 2 == 1:
+        cycle += 1
+
+    openstates_key = get_secret("OPENSTATES_API_KEY")
+
+    async def get_openstates_roster() -> list[dict[str, Any]]:
+        if not openstates_key:
+            return []
+
+        async def _load() -> list[dict[str, Any]]:
+            try:
+                resp = await client.get(
+                    "https://v3.openstates.org/people",
+                    params={"jurisdiction": st.lower(), "per_page": 50},
+                    headers={"X-API-KEY": openstates_key},
+                )
+                resp.raise_for_status()
+                out = []
+                for p in resp.json().get("results", []):
+                    cname = p.get("name")
+                    if not cname:
+                        continue
+                    role = p.get("current_role") or {}
+                    title = role.get("title") or "State Legislator"
+                    dist = role.get("district")
+                    office = f"{title} (District {dist})" if dist else title
+                    out.append(
+                        {
+                            "name": cname,
+                            "party": p.get("party"),
+                            "office": office,
+                            "source": "Open States",
+                            "url": p.get("openstates_url"),
+                            "research_query": {
+                                "name": cname,
+                                "state": st,
+                                "cycle": cycle,
+                                "office": office,
+                            },
+                        }
+                    )
+                return out
+            except (httpx.HTTPError, ValueError):
+                return []
+
+        res, _ = await cache.get_or_compute(
+            "state:openstates_people", st, RECORDS_TTL_SECONDS, _load, should_cache=bool
+        )
+        return res
+
+    (cong_reps, fec_cands), state_legs = await asyncio.gather(
+        _fetch_district_officials(client, cache, st, None, None, None),
+        get_openstates_roster(),
+    )
+
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    sources_used: list[str] = []
+    for item in fec_cands + cong_reps + state_legs:
+        name = (item.get("name") or "").strip()
+        if not name:
+            continue
+        norm = " ".join(name.casefold().split())
+        if norm in seen:
+            continue
+        seen.add(norm)
+        src = item.get("source")
+        if src and src not in sources_used:
+            sources_used.append(src)
+        merged.append(item)
+
+    merged.sort(key=lambda c: c["name"].casefold())
+    return {
+        "state": st,
+        "state_name": STATE_FIPS[st][1],
+        "candidates": merged,
+        "sources_used": sources_used,
+    }
+
+
 async def fetch_ballot(
     client: httpx.AsyncClient,
     cache: CacheStore,
