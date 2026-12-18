@@ -69,7 +69,7 @@ class MergedCompatibilityTests(unittest.TestCase):
             body = health_resp.json()
             self.assertEqual(body["status"], "ok")
             self.assertIn("govinfo_configured", body)
-            self.assertIn("libretranslate_configured", body)
+            self.assertIn("free_translator_configured", body)
             self.assertIn("model", body)
 
             # Without GOOGLE_API_KEY, /api/ask returns 503 cleanly.
@@ -134,6 +134,18 @@ class MergedCompatibilityTests(unittest.TestCase):
             res = asyncio.run(_run())
             self.assertEqual(res["info"]["status"], "error")
             self.assertIn("CONGRESS_API_KEY", res["info"]["message"])
+
+    def test_free_translator_tools_and_fallback(self) -> None:
+        from translator_tools import list_translation_languages, translate_text
+
+        langs = list_translation_languages()
+        self.assertEqual(langs["status"], "success")
+        self.assertTrue(any(x["code"] == "es" for x in langs["languages"]))
+
+        with patch("translator_tools._translate_cached", return_value=("Hola", "MyMemory (free public API)")):
+            res = translate_text("Hello", "es")
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["translation"], "Hola")
 
 
 if __name__ == "__main__":
