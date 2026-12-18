@@ -29,6 +29,7 @@ if __package__:
         SpeechListResult,
         SpeechSummary,
         SpeechSummarizeRequest,
+        StateCandidateList,
         TranslationBatch,
     )
 else:
@@ -49,6 +50,7 @@ else:
         SpeechListResult,
         SpeechSummary,
         SpeechSummarizeRequest,
+        StateCandidateList,
         TranslationBatch,
     )
 
@@ -380,6 +382,25 @@ class CivicAgentEngine:
         res = await self._run_grounded_pipeline(gather_prompt, build_synth, SpeechListResult)
         res.speeches = sort_speeches_newest_first(res.speeches)[:limit]
         return res
+
+    async def discover_state_candidates(self, state: str, state_name: str) -> StateCandidateList:
+        """Grounded fallback listing federal and major statewide candidates/officials in a state."""
+        today = datetime.date.today().isoformat()
+        gather_prompt = (
+            f"Today's date is {today}. List current major federal officials (U.S. Senators, U.S. "
+            f"Representatives) and active federal/statewide candidates in {state_name} ({state}).\n"
+            "Include each person's full name, party (if known), current/sought office, and an official URL."
+        )
+
+        def build_synth(notes: str, web_sources: list[dict[str, str]]) -> str:
+            return (
+                f"Return a StateCandidateList for state='{state}' listing verified candidates and "
+                "officials found in the notes. Cite ONLY URLs from the allowed sources.\n"
+                f"Notes:\n{notes}\n\n"
+                f"Allowed sources: {json.dumps(web_sources, ensure_ascii=False)}"
+            )
+
+        return await self._run_grounded_pipeline(gather_prompt, build_synth, StateCandidateList)
 
     async def summarize_speech_by_search(self, req: SpeechSummarizeRequest) -> SpeechSummary:
         """Grounded fallback summary when a speech URL cannot be scraped directly."""
