@@ -25,7 +25,7 @@ from schemas import (
 from service import AsyncLoopRunner, CivicService, ServiceError
 
 st.set_page_config(
-    page_title="CivicBrief — Non-Partisan Civic Research",
+    page_title="CivicBrief 2 — Non-Partisan Civic Research",
     page_icon="🏛️",
     layout="wide",
 )
@@ -176,7 +176,7 @@ def _render_candidate_report(data: dict[str, Any], lang: str = "en") -> None:
 # --- Sidebar ---
 status = service.health()
 with st.sidebar:
-    st.title("CivicBrief")
+    st.title("CivicBrief 2")
     st.caption("Non-partisan speech, current-event, comparison, ballot & legislative research.")
     st.markdown("**Configured Services**")
     trans_label = (
@@ -220,9 +220,11 @@ st.session_state.setdefault("ballot_speech_active", False)
 st.session_state.setdefault("speech_candidate", None)
 st.session_state.setdefault("discovered_speeches", None)
 st.session_state.setdefault("politician_speech_output", None)
+st.session_state.setdefault("speech_state_candidates", None)
+st.session_state.setdefault("speech_research_result", None)
 st.session_state.setdefault("civic_chat_history", [])
 
-st.title("🏛️ CivicBrief")
+st.title("🏛️ CivicBrief 2")
 tab_ballot, tab_speech, tab_views, tab_compare, tab_records = st.tabs(
     [
         "🗳️ My Ballot",
@@ -402,6 +404,8 @@ def _render_person_action_row(
     url: str | None,
     rq: dict[str, Any] | None,
     key_prefix: str,
+    *,
+    from_ballot: bool = True,
 ) -> None:
     c1, c2, c3, c4 = st.columns([3, 1, 1, 1])
     party_str = f" ({party})" if party else ""
@@ -412,7 +416,8 @@ def _render_person_action_row(
         c1.markdown(f"[Official profile]({url})")
     if rq and c2.button("Research", key=f"res_{key_prefix}"):
         with st.spinner(f"Researching {name}..."):
-            st.session_state["ballot_research_result"] = run_async(
+            res_key = "ballot_research_result" if from_ballot else "speech_research_result"
+            st.session_state[res_key] = run_async(
                 service.research_candidate(CandidateQuery(**rq))
             )
     if rq and c3.button("+ Compare", key=f"cmp_{key_prefix}"):
@@ -434,7 +439,7 @@ def _render_person_action_row(
                     rq["name"],
                     state=rq.get("state"),
                     office=rq.get("office"),
-                    from_ballot=True,
+                    from_ballot=from_ballot,
                 )
         except ServiceError as exc:
             st.error(exc.detail)
@@ -636,13 +641,73 @@ with tab_speech:
     )
 
     if input_mode == "Politician / Ballot Candidate":
+        st.markdown("#### Filter Candidates by State")
+        st_col1, st_col2 = st.columns([2, 1])
+        sp_state_codes = sorted(STATE_FIPS.keys())
+        chosen_sp_state = st_col1.selectbox(
+            "State",
+            options=sp_state_codes,
+            format_func=lambda code: f"{code} — {STATE_FIPS[code][1]}",
+            key="speech_filter_state",
+        )
+        st_col2.markdown("<br>", unsafe_allow_html=True)
+        if st_col2.button("List Candidates in State", type="primary", key="list_state_cands_btn"):
+            with st.spinner(f"Loading candidates in {STATE_FIPS[chosen_sp_state][1]}..."):
+                st.session_state["speech_state_candidates"] = run_async(
+                    service.list_state_candidates(chosen_sp_state)
+                )
+                st.session_state["speech_research_result"] = None
+
+        state_cands_data = st.session_state.get("speech_state_candidates")
+        if state_cands_data:
+            all_state_cands = state_cands_data.get("candidates") or []
+            st_label = state_cands_data.get("state_name") or state_cands_data.get("state", "")
+            sources_str = ", ".join(state_cands_data.get("sources_used") or []) or "none"
+            st.caption(f"{len(all_state_cands)} candidates/officials found in {st_label} (Sources: {sources_str})")
+
+            if all_state_cands:
+                filter_text = st.text_input(
+                    "Filter candidate list by name, party, or office",
+                    placeholder="e.g. Senator, Democrat, Smith...",
+                    key="speech_cand_list_filter",
+                )
+                needle = filter_text.strip().casefold()
+                visible_cands = [
+                    c
+                    for c in all_state_cands
+                    if not needle
+                    or needle in (c.get("name") or "").casefold()
+                    or needle in (c.get("party") or "").casefold()
+                    or needle in (c.get("office") or "").casefold()
+                ]
+                st.caption(f"Showing {len(visible_cands)} of {len(all_state_cands)} in {st_label}")
+                with st.expander(f"Candidates in {st_label} ({len(visible_cands)})", expanded=True):
+                    for ci, cand in enumerate(visible_cands):
+                        sub = f"{cand.get('office', '')} · Source: {cand.get('source', '')}".strip(" ·")
+                        _render_person_action_row(
+                            cand["name"],
+                            cand.get("party"),
+                            sub,
+                            cand.get("url"),
+                            cand.get("research_query"),
+                            f"sp_state_{state_cands_data.get('state', '')}_{ci}",
+                            from_ballot=False,
+                        )
+            else:
+                st.info(
+                    f"No candidates returned for {st_label}. Configure `FEC_API_KEY`, "
+                    "`CONGRESS_API_KEY`, `OPENSTATES_API_KEY`, or `GOOGLE_API_KEY`."
+                )
+
+        st.divider()
         preset_cand = st.session_state.get("speech_candidate") or {}
         with st.form("politician_speech_search_form"):
+            st.caption("Or enter any politician name directly:")
             sc1, sc2, sc3 = st.columns([2, 1, 2])
             p_name = sc1.text_input(
                 "Politician / Candidate Name",
                 value=preset_cand.get("name", ""),
-                placeholder="Select from My Ballot or type a name...",
+                placeholder="Pick from state list above, My Ballot, or type a name...",
             )
             p_state = sc2.text_input(
                 "State (optional, 2 letters)",
@@ -671,6 +736,12 @@ with tab_speech:
                 st.error(getattr(exc, "detail", str(exc)))
 
         _render_politician_speech_panel("tab", active_lang)
+
+        if st.session_state.get("speech_research_result"):
+            st.divider()
+            sr = st.session_state["speech_research_result"]
+            st.markdown(f"### Candidate Brief: {sr['candidate']['name']}")
+            _render_candidate_report(sr, active_lang)
     else:
         with st.form("speech_form"):
             if input_mode == "Paste Transcript":
