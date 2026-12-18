@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 from typing import Any
 
 import streamlit as st
@@ -32,7 +33,7 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_runtime(runtime_version: str = "2026-12-18-v6") -> tuple[AsyncLoopRunner, CivicService]:
+def get_runtime(runtime_version: str = "2026-12-18-v7") -> tuple[AsyncLoopRunner, CivicService]:
     runner = AsyncLoopRunner()
     service = CivicService()
     runner.run(service.startup())
@@ -42,8 +43,19 @@ def get_runtime(runtime_version: str = "2026-12-18-v6") -> tuple[AsyncLoopRunner
 runner, service = get_runtime()
 
 
-def run_async(coro: Any, timeout: float = 180.0) -> Any:
+def run_async(coro: Any, timeout: float = 180.0, *, tag: str | None = None) -> Any:
+    if tag is not None:
+        try:
+            return runner.run(coro, timeout=timeout, tag=tag)
+        except TypeError:
+            return runner.run(coro, timeout=timeout)
     return runner.run(coro, timeout=timeout)
+
+
+def cancel_tasks(tag: str | None = None) -> int:
+    if hasattr(runner, "cancel"):
+        return int(runner.cancel(tag=tag))
+    return 0
 
 
 _SKIP_TRANSLATE_KEYS = {
@@ -215,6 +227,16 @@ with st.sidebar:
         )
 
     st.divider()
+    if st.button("⏹️ Stop All Running Requests", key="sidebar_cancel_all", use_container_width=True):
+        stopped = cancel_tasks()
+        st.session_state["speech_tab_notice"] = (
+            f"Cancelled {stopped} active background request(s)."
+            if stopped
+            else "Stopped active request."
+        )
+        st.info(st.session_state["speech_tab_notice"])
+
+    st.divider()
     st.caption(
         "Neutrality notice: Outputs summarize retrieved sources and official registries. "
         "They do not verify ballot eligibility or recommend voting choices."
@@ -356,6 +378,8 @@ def _build_metadata_fallback_summary(
 
 
 def _format_ui_error(exc: Exception) -> str:
+    if isinstance(exc, concurrent.futures.CancelledError):
+        return "Request cancelled by user."
     if isinstance(exc, ValidationError):
         errs = exc.errors()
         if errs:
@@ -384,7 +408,7 @@ def _load_speeches_for_candidate(
         topic=clean_topic,
         limit=10,
     )
-    discovered = run_async(service.find_speeches(req))
+    discovered = run_async(service.find_speeches(req), tag="speech_broad")
     speeches = discovered.get("speeches") or []
     summary_output: dict[str, Any] | None = None
     if speeches:
@@ -397,8 +421,10 @@ def _load_speeches_for_candidate(
                 topic=clean_topic,
                 verify_claims=False,
             )
-            res = run_async(service.broad_speech_summary(broad_req, speeches=items))
+            res = run_async(service.broad_speech_summary(broad_req, speeches=items), tag="speech_broad")
             summary_output = {"is_broad": True, "summary": res["summary"]}
+        except concurrent.futures.CancelledError:
+            raise
         except Exception as exc:
             reason = _format_ui_error(exc)
             summary_output = {
@@ -458,7 +484,8 @@ def _render_broad_speech_panel(key_ns: str, active_lang: str) -> None:
         f"Synthesizes across all {len(speeches)} discovered speeches & essays (most recent to oldest). "
         "To select and summarize one individual speech, switch to the **📄 Specific Speech** tab."
     )
-    if st.button("Regenerate Broad Summary", type="primary", key=f"broad_btn_{key_ns}"):
+    b_col1, b_col2 = st.columns([2, 1])
+    if b_col1.button("Regenerate Broad Summary", type="primary", key=f"broad_btn_{key_ns}"):
         try:
             req = BroadSpeechSummaryRequest(
                 speaker=speaker,
@@ -469,9 +496,12 @@ def _render_broad_speech_panel(key_ns: str, active_lang: str) -> None:
             )
             items = [SpeechCandidateItem(**s) for s in speeches]
             with st.spinner(f"Building Broad Summary across {len(items)} speeches & essays..."):
-                res = run_async(service.broad_speech_summary(req, speeches=items))
+                res = run_async(service.broad_speech_summary(req, speeches=items), tag="speech_broad")
             st.session_state["politician_speech_output"] = {"is_broad": True, "summary": res["summary"]}
             st.session_state["speech_tab_error"] = None
+            st.rerun()
+        except concurrent.futures.CancelledError:
+            st.session_state["speech_tab_notice"] = "Cancelled broad summary generation."
             st.rerun()
         except Exception as exc:
             reason = _format_ui_error(exc)
@@ -480,6 +510,10 @@ def _render_broad_speech_panel(key_ns: str, active_lang: str) -> None:
                 "is_broad": True,
                 "summary": _build_metadata_fallback_summary(speaker, speeches, reason),
             }
+    if b_col2.button("⏹️ Cancel Retrieval", key=f"cancel_broad_panel_{key_ns}"):
+        cancel_tasks("speech_broad")
+        st.session_state["speech_tab_notice"] = "Stopped speech & essay retrieval."
+        st.rerun()
 
 
 def _render_person_action_row(
@@ -513,7 +547,10 @@ def _render_person_action_row(
                 office=(effective_rq.get("office") or "")[:100] if effective_rq.get("office") and len(str(effective_rq.get("office"))) >= 2 else None,
             )
             with st.spinner(f"Researching {name}..."):
-                res = run_async(service.research_candidate(cq))
+                res = run_async(
+                    service.research_candidate(cq),
+                    tag="ballot" if from_ballot else "speech_broad",
+                )
             res_key = "ballot_research_result" if from_ballot else "speech_research_result"
             st.session_state[res_key] = res
             if not from_ballot:
@@ -574,7 +611,11 @@ def _render_person_action_row(
 
 # --- Tab 1: My Ballot & Representatives ---
 with tab_ballot:
-    st.subheader("Find Ballot Contests & Current Representatives")
+    bal_hdr, bal_cancel = st.columns([4, 1])
+    bal_hdr.subheader("Find Ballot Contests & Current Representatives")
+    if bal_cancel.button("⏹️ Cancel Lookup", key="cancel_ballot_btn"):
+        cancel_tasks("ballot")
+        st.info("Cancelled ballot/candidate lookup.")
     st.caption(
         "Combines Google Civic active ballots (when an election is live) with year-round "
         "federal/state district lookup (Census Geocoder + Congress.gov + Open States + FEC)."
@@ -645,7 +686,7 @@ with tab_ballot:
                 election_id=effective_eid,
             )
             with st.spinner("Looking up ballot contests and district representatives..."):
-                st.session_state["ballot_result"] = run_async(service.ballot_lookup(q))
+                st.session_state["ballot_result"] = run_async(service.ballot_lookup(q), tag="ballot")
                 st.session_state["ballot_research_result"] = None
         except ValidationError as exc:
             st.warning(exc.errors()[0]["msg"])
@@ -752,7 +793,13 @@ with tab_ballot:
 
 # --- Tab 2: Broad Speech Summary ---
 with tab_speech:
-    st.subheader("Broad Speech & Essay Summary")
+    sp_hdr, sp_cancel = st.columns([4, 1])
+    sp_hdr.subheader("Broad Speech & Essay Summary")
+    if sp_cancel.button("⏹️ Cancel Retrieval", key="cancel_broad_speech_btn"):
+        cancel_tasks("speech_broad")
+        st.session_state["speech_tab_error"] = None
+        st.session_state["speech_tab_notice"] = "Stopped retrieving speeches & essays."
+        st.rerun()
     st.caption(
         "Discover a politician's public speeches and essays and generate a comprehensive overview of their views, "
         "main claims, and current-event positions. To inspect a single speech or paste text/URL, use **📄 Specific Speech**."
@@ -778,11 +825,14 @@ with tab_speech:
             st.session_state["speech_tab_error"] = None
             st.session_state["speech_tab_notice"] = None
             with st.spinner(f"Loading candidates in {STATE_FIPS[chosen_sp_state][1]}..."):
-                raw_state_cands = run_async(service.list_state_candidates(chosen_sp_state))
+                raw_state_cands = run_async(
+                    service.list_state_candidates(chosen_sp_state), tag="speech_broad"
+                )
             if raw_state_cands.get("candidates") and hasattr(service, "filter_candidates_with_speeches"):
                 with st.spinner("Checking which candidates have speech data across APIs..."):
                     avail = run_async(
-                        service.filter_candidates_with_speeches(raw_state_cands["candidates"])
+                        service.filter_candidates_with_speeches(raw_state_cands["candidates"]),
+                        tag="speech_broad",
                     )
                 raw_state_cands["speech_availability"] = avail
             st.session_state["speech_state_candidates"] = raw_state_cands
@@ -793,6 +843,8 @@ with tab_speech:
                     "Configure at least one candidate/AI key (`FEC_API_KEY`, `CONGRESS_API_KEY`, "
                     "`OPENSTATES_API_KEY`, or `GOOGLE_API_KEY`)."
                 )
+        except concurrent.futures.CancelledError:
+            st.session_state["speech_tab_notice"] = "Cancelled candidate & speech availability retrieval."
         except Exception as exc:
             st.session_state["speech_tab_error"] = (
                 f"Failed to load candidates for {STATE_FIPS[chosen_sp_state][1]}: {_format_ui_error(exc)}"
@@ -953,7 +1005,13 @@ with tab_speech:
 
 # --- Tab 3: Specific Speech Selection & Summarizer (Dedicated Space) ---
 with tab_specific_speech:
-    st.subheader("Specific Speech / Essay Selection & Summarizer")
+    spec_hdr, spec_cancel = st.columns([4, 1])
+    spec_hdr.subheader("Specific Speech / Essay Selection & Summarizer")
+    if spec_cancel.button("⏹️ Cancel Retrieval", key="cancel_specific_speech_btn"):
+        cancel_tasks("speech_specific")
+        st.session_state["specific_speech_error"] = None
+        st.session_state["direct_speech_error"] = None
+        st.info("Stopped speech/essay retrieval & summarization.")
     st.caption(
         "Dedicated workspace for choosing an individual speech or essay (most recent to oldest), "
         "pasting a transcript, or summarizing a specific public speech URL."
@@ -1005,7 +1063,7 @@ with tab_specific_speech:
                         limit=10,
                     )
                     with st.spinner(f"Loading speech list for {s_name.strip()}..."):
-                        discovered = run_async(service.find_speeches(req))
+                        discovered = run_async(service.find_speeches(req), tag="speech_specific")
                     st.session_state["speech_candidate"] = {
                         "name": s_name.strip(),
                         "state": s_state.strip().upper() or None,
@@ -1067,7 +1125,7 @@ with tab_specific_speech:
                             allow_search_fallback=True,
                         )
                         with st.spinner(f"Summarizing '{chosen.get('title', 'speech')}'..."):
-                            res = run_async(service.summarize_speech(req))
+                            res = run_async(service.summarize_speech(req), tag="speech_specific")
                         st.session_state["specific_speech_output"] = res["summary"]
                     except Exception as exc:
                         st.session_state["specific_speech_output"] = None
@@ -1123,7 +1181,7 @@ with tab_specific_speech:
                         allow_search_fallback=bool(speech_url and service.engine is not None),
                     )
                     with st.spinner("Analyzing speech..."):
-                        res = run_async(service.summarize_speech(req))
+                        res = run_async(service.summarize_speech(req), tag="speech_specific")
                     st.session_state["direct_speech_output"] = res["summary"]
                 except Exception as exc:
                     st.session_state["direct_speech_output"] = None
@@ -1138,9 +1196,13 @@ with tab_specific_speech:
                 st.session_state["direct_speech_output"], active_lang, is_broad=False
             )
 
-# --- Tab 3: Current Event Views ---
+# --- Tab 4: Current Event Views ---
 with tab_views:
-    st.subheader("Politician Views on Current Events")
+    vw_hdr, vw_cancel = st.columns([4, 1])
+    vw_hdr.subheader("Politician Views on Current Events")
+    if vw_cancel.button("⏹️ Cancel Search", key="cancel_views_btn"):
+        cancel_tasks("views")
+        st.info("Cancelled current-event views lookup.")
     with st.form("views_form"):
         vc1, vc2 = st.columns(2)
         politician = vc1.text_input("Politician Name", placeholder="e.g. Bernie Sanders")
@@ -1161,7 +1223,7 @@ with tab_views:
                 office=v_office.strip() or None,
             )
             with st.spinner("Gathering grounded statements and records..."):
-                res = run_async(service.current_event_views(q))
+                res = run_async(service.current_event_views(q), tag="views")
             views = _translate_payload(res["views"], active_lang)
             st.caption(res.get("notice", ""))
             st.markdown(f"### {views['politician']} on {views['topic']}")
@@ -1178,14 +1240,20 @@ with tab_views:
                     st.markdown(f"- {m}")
             _render_sources(views.get("sources", []))
             _render_official_records(res.get("records", []))
+        except concurrent.futures.CancelledError:
+            st.info("Current-event views lookup cancelled.")
         except (ValidationError, ValueError) as exc:
             st.warning(str(exc))
         except ServiceError as exc:
             st.error(exc.detail)
 
-# --- Tab 4: Compare Politicians ---
+# --- Tab 5: Compare Politicians ---
 with tab_compare:
-    st.subheader("Compare Politicians Side-by-Side")
+    cmp_hdr, cmp_cancel = st.columns([4, 1])
+    cmp_hdr.subheader("Compare Politicians Side-by-Side")
+    if cmp_cancel.button("⏹️ Cancel Comparison", key="cancel_compare_btn"):
+        cancel_tasks("compare")
+        st.info("Cancelled politician comparison.")
     pool = st.session_state["compare_pool"]
     if pool:
         st.caption("Pre-loaded from My Ballot:")
@@ -1235,7 +1303,7 @@ with tab_compare:
                 same_contest_only=same_contest,
             )
             with st.spinner("Researching candidates concurrently and synthesizing comparison..."):
-                res = run_async(service.compare_politicians(req))
+                res = run_async(service.compare_politicians(req), tag="compare")
 
             comp = _translate_payload(res.get("comparison"), active_lang)
             if comp:
@@ -1271,6 +1339,8 @@ with tab_compare:
                 with rcol:
                     st.markdown(f"#### {cand_res['candidate']['name']}")
                     _render_candidate_report(cand_res, active_lang)
+        except concurrent.futures.CancelledError:
+            st.info("Politician comparison cancelled.")
         except (ValidationError, ValueError) as exc:
             st.warning(str(exc))
         except ServiceError as exc:
