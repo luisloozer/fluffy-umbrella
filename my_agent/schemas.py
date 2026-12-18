@@ -55,12 +55,36 @@ class SpeechSummarizeRequest(BaseModel):
         default=False,
         description="When true, runs a grounded web search to contextualize verifiable claims.",
     )
+    allow_search_fallback: bool = Field(
+        default=False,
+        description="When true, falls back to grounded web search if the speech URL cannot be scraped.",
+    )
 
     @model_validator(mode="after")
     def require_text_or_url(self) -> SpeechSummarizeRequest:
         if not self.text and not self.speech_url:
             raise ValueError("Provide either speech 'text' or 'speech_url'.")
         return self
+
+
+class SpeechSearchRequest(BaseModel):
+    """Search for public speeches by a politician, ordered most recent to oldest."""
+
+    speaker: str = Field(min_length=2, max_length=100)
+    state: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
+    office: str | None = Field(default=None, min_length=2, max_length=100)
+    topic: str | None = Field(default=None, min_length=2, max_length=200)
+    limit: int = Field(default=10, ge=1, le=20)
+
+
+class BroadSpeechSummaryRequest(BaseModel):
+    """Produce a Broad Summary across all discovered public speeches for a politician."""
+
+    speaker: str = Field(min_length=2, max_length=100)
+    state: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
+    office: str | None = Field(default=None, min_length=2, max_length=100)
+    topic: str | None = Field(default=None, min_length=2, max_length=200)
+    verify_claims: bool = Field(default=False)
 
 
 class ComparisonRequest(BaseModel):
@@ -234,6 +258,33 @@ class SpeechSummary(BaseModel):
     overview: str
     main_themes: list[str] = Field(default_factory=list)
     policy_proposals: list[str] = Field(default_factory=list)
+    claims_and_quotes: list[SpeechClaim] = Field(default_factory=list)
+    omissions_and_caveats: list[str] = Field(default_factory=list)
+    sources: list[AttributedSource] = Field(default_factory=list)
+
+
+class SpeechCandidateItem(BaseModel):
+    title: str
+    date: str = Field(description="ISO date YYYY-MM-DD when known, else YYYY-MM, YYYY, or Unknown.")
+    venue_or_event: str | None = None
+    url: str
+    summary_snippet: str | None = None
+
+
+class SpeechListResult(BaseModel):
+    speaker: str
+    speeches: list[SpeechCandidateItem] = Field(default_factory=list)
+    notes: str | None = None
+    sources: list[AttributedSource] = Field(default_factory=list)
+
+
+class BroadSpeechSummary(BaseModel):
+    speaker: str
+    overview: str
+    speeches_covered: list[SpeechCandidateItem] = Field(default_factory=list)
+    main_themes: list[str] = Field(default_factory=list)
+    policy_proposals: list[str] = Field(default_factory=list)
+    evolution_or_consistency: list[str] = Field(default_factory=list)
     claims_and_quotes: list[SpeechClaim] = Field(default_factory=list)
     omissions_and_caveats: list[str] = Field(default_factory=list)
     sources: list[AttributedSource] = Field(default_factory=list)
