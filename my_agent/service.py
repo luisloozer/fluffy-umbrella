@@ -504,17 +504,32 @@ class CivicService:
                 except Exception:
                     return None
             speeches = res.get("speeches") or []
-            if not speeches:
-                return None
-            return {
-                **cand,
-                "speech_count": len(speeches),
-                "speech_sources": res.get("sources_used") or [],
-            }
+            if speeches:
+                return {
+                    **cand,
+                    "speech_count": len(speeches),
+                    "speech_sources": res.get("sources_used") or [],
+                }
+            src = (cand.get("source") or "").casefold()
+            office_cf = (cand.get("office") or "").casefold()
+            is_congress = "congress" in src or "u.s. senator" in office_cf or "u.s. representative" in office_cf
+            if self.engine is not None and is_congress:
+                return {
+                    **cand,
+                    "speech_count": 0,
+                    "speech_sources": ["Google Search (Transcripts)"],
+                }
+            return None
 
         probed = await asyncio.gather(*(_probe(c) for c in to_check))
         available = [p for p in probed if p is not None]
-        available.sort(key=lambda c: (-(c.get("speech_count") or 0), c["name"].casefold()))
+        available.sort(
+            key=lambda c: (
+                -(c.get("speech_count") or 0),
+                0 if "Google Search (Transcripts)" in (c.get("speech_sources") or []) else 1,
+                c["name"].casefold(),
+            )
+        )
 
         return {
             "candidates": available,
@@ -531,6 +546,8 @@ class CivicService:
             names.insert(0, "GovInfo (CREC/CPD)")
         if get_secret("CONGRESS_API_KEY"):
             names.insert(1 if get_secret("GOVINFO_API_KEY") else 0, "Congress.gov (CREC)")
+        if self.engine is not None:
+            names.append("Google Search (Transcripts)")
         return names
 
     async def broad_speech_summary(
@@ -593,7 +610,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech_broad:v1", cache_key, self.default_ttl, _compute
+            "speech_broad:v2", cache_key, self.default_ttl, _compute
         )
         return {**data, "cached": cached}
 
