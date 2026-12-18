@@ -76,7 +76,6 @@ CIVIC_TOOLS = [
     get_state_bill,
     find_state_legislators,
     get_translation_glossary,
-    translate_text,
     list_translation_languages,
 ]
 
