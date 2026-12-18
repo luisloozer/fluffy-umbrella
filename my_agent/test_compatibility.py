@@ -275,6 +275,89 @@ class MergedCompatibilityTests(unittest.TestCase):
             self.assertEqual([c["name"] for c in res["candidates"]], ["Bernie Sanders", "Peter Welch"])
             self.assertTrue(all("research_query" in c for c in res["candidates"]))
 
+    def test_speech_schema_normalization_and_fenced_json_parse(self) -> None:
+        import asyncio
+
+        item = SpeechCandidateItem(title="Town Hall", date="", url=None)  # type: ignore[arg-type]
+        self.assertEqual(item.url, "")
+        self.assertEqual(item.date, "Unknown")
+
+        req = SpeechSearchRequest(speaker="  JANE DOE  ", state="ca", office="X" * 120)
+        self.assertEqual(req.state, "CA")
+        self.assertEqual(len(req.office or ""), 100)
+
+        fenced_json = (
+            '```json\n'
+            '{"speaker": "Jane Doe", "speeches": ['
+            '{"title": "Floor Remarks", "date": "2026-04-01", "url": "https://example.com/r"}'
+            ']}\n```'
+        )
+        fake_client = _FakeGenAIClient([
+            SimpleNamespace(text="notes", candidates=[]),
+            SimpleNamespace(text=fenced_json, parsed=None),
+        ])
+        engine = CivicAgentEngine(fake_client)  # type: ignore[arg-type]
+        found = asyncio.run(engine.discover_speeches("JANE DOE", state="CA"))
+        self.assertEqual(len(found.speeches), 1)
+        self.assertEqual(found.speeches[0].title, "Floor Remarks")
+
+    def test_find_speeches_merges_apis_and_falls_back_when_ai_fails(self) -> None:
+        import asyncio
+        from service import ServiceError
+
+        api_payload = {
+            "speeches": [
+                {
+                    "title": "Congressional Floor Statement",
+                    "date": "2026-08-12",
+                    "venue_or_event": "Congressional Record (GovInfo)",
+                    "url": "https://www.govinfo.gov/content/pkg/CREC-2026-08-12/html/CREC-2026-08-12-pt1-PgS1.htm",
+                    "summary_snippet": "Official record.",
+                }
+            ],
+            "sources_used": ["GovInfo"],
+            "errors": [],
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = CivicService(db_path=Path(tmpdir) / "test.db")
+
+            async def _run_fallback() -> dict:
+                await svc.startup()
+                svc.engine = CivicAgentEngine(_FakeGenAIClient([]))  # type: ignore[arg-type]
+                try:
+                    with (
+                        patch("service.fetch_official_speeches", return_value=api_payload),
+                        patch.object(svc.engine, "discover_speeches", side_effect=RuntimeError("HTTP 429 quota")),
+                    ):
+                        return await svc.find_speeches(SpeechSearchRequest(speaker="Jane Doe", state="CA"))
+                finally:
+                    await svc.shutdown()
+
+            res = asyncio.run(_run_fallback())
+            self.assertEqual(len(res["speeches"]), 1)
+            self.assertEqual(res["speeches"][0]["title"], "Congressional Floor Statement")
+            self.assertIn("GovInfo", res.get("notes") or "")
+
+            async def _run_both_fail() -> None:
+                await svc.startup()
+                svc.engine = CivicAgentEngine(_FakeGenAIClient([]))  # type: ignore[arg-type]
+                try:
+                    with (
+                        patch(
+                            "service.fetch_official_speeches",
+                            return_value={"speeches": [], "sources_used": [], "errors": []},
+                        ),
+                        patch.object(svc.engine, "discover_speeches", side_effect=TimeoutError("timed out")),
+                    ):
+                        await svc.find_speeches(SpeechSearchRequest(speaker="Nobody"))
+                finally:
+                    await svc.shutdown()
+
+            with self.assertRaises(ServiceError) as ctx:
+                asyncio.run(_run_both_fail())
+            self.assertIn("timed out", ctx.exception.detail)
+
 
 if __name__ == "__main__":
     unittest.main()
