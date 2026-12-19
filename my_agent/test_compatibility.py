@@ -739,6 +739,34 @@ class MergedCompatibilityTests(unittest.TestCase):
         self.assertNotIn("TOPIC FREQUENCY", rendered)
         self.assertNotIn("Volunteer", rendered)
 
+    def test_briefing_evidence_only_from_fetched_sources_and_source_kinds(self) -> None:
+        from retrieval import classify_source_kind
+        from service import _build_extractive_issue_sections, _issue_gaps
+
+        self.assertEqual(classify_source_kind("https://www.rickscott.senate.gov/x"), "official government publication")
+        self.assertEqual(classify_source_kind("https://www.c-span.org/video/1"), "transcript or recording")
+        self.assertEqual(classify_source_kind("https://x.com/a", "The Hill", "Opinion: Scott is wrong"), "opinion article")
+        self.assertEqual(classify_source_kind("https://x.com/a", "Reuters", "Scott plan"), "news report")
+
+        text = "We must cut federal spending and balance the budget to restore opportunity for young families."
+        fetched_sp = SpeechCandidateItem(
+            title="Floor Remarks", date="2026-11-02", url="https://a.senate.gov/r", venue_or_event="Senate Floor"
+        )
+        headline_only = SpeechCandidateItem(
+            title="Scott spending budget fight", date="2026-11-03", url="https://news.example.com/z"
+        )
+        sections, _ = _build_extractive_issue_sections(
+            "Rick Scott",
+            [fetched_sp, headline_only],
+            text,
+            fetched_urls={fetched_sp.url},
+            doc_texts={fetched_sp.url: text},
+        )
+        urls = [ev.url for s in sections for ev in s.evidence]
+        self.assertIn("https://a.senate.gov/r", urls)
+        self.assertNotIn("https://news.example.com/z", urls)
+        self.assertTrue(_issue_gaps(sections))
+
 
 if __name__ == "__main__":
     unittest.main()
