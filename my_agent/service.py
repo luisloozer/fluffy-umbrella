@@ -24,6 +24,7 @@ if __package__:
     from .govinfo_tools import list_recent_govinfo_packages
     from .openstates_tools import find_state_legislators, search_state_bills
     from .retrieval import (
+        classify_source_kind,
         clean_transcript_text,
         fetch_ballot,
         fetch_civic_elections,
@@ -46,12 +47,14 @@ if __package__:
         CurrentEventViewsReport,
         FederalBillQuery,
         FederalRegisterQuery,
+        EvidenceItem,
         GovInfoQuery,
         IssueViewSection,
         SpeechCandidateItem,
         SpeechClaim,
         SpeechListResult,
         SpeechSearchRequest,
+        SourceLogEntry,
         SpeechSummary,
         SpeechSummarizeRequest,
         StateBillsQuery,
@@ -68,6 +71,7 @@ else:
     from govinfo_tools import list_recent_govinfo_packages
     from openstates_tools import find_state_legislators, search_state_bills
     from retrieval import (
+        classify_source_kind,
         clean_transcript_text,
         fetch_ballot,
         fetch_civic_elections,
@@ -90,12 +94,14 @@ else:
         CurrentEventViewsReport,
         FederalBillQuery,
         FederalRegisterQuery,
+        EvidenceItem,
         GovInfoQuery,
         IssueViewSection,
         SpeechCandidateItem,
         SpeechClaim,
         SpeechListResult,
         SpeechSearchRequest,
+        SourceLogEntry,
         SpeechSummary,
         SpeechSummarizeRequest,
         StateBillsQuery,
@@ -253,13 +259,76 @@ def _default_attribution_note(speaker: str | None) -> str:
     )
 
 
+_POLICY_HINT_RE = re.compile(
+    r"\b(act|bill|amendment|resolution|legislation|initiative|executive order|sanctions|proposal)\b", re.IGNORECASE
+)
+_PRIMARY_KINDS = ("official government publication", "transcript or recording", "interview")
+
+
+def _kind_of(sp: SpeechCandidateItem) -> str:
+    return getattr(sp, "source_kind", None) or classify_source_kind(sp.url or "", sp.venue_or_event or "", sp.title or "")
+
+
+def _default_methodology(speaker: str | None, n_sources: int, n_fulltext: int) -> str:
+    who = speaker or "the politician"
+    return (
+        f"Sources for {who} were discovered through official government and archive APIs (Congressional Record/GovInfo, "
+        "member .senate.gov/.house.gov press pages, Internet Archive, Wikisource, Federal Register), news search feeds "
+        "(Google News, Bing News) and, when configured, Tavily web search. "
+        f"{n_sources} items were retrieved and {n_fulltext} had their full text read and analyzed; items for which only a "
+        "headline or search-result summary was available were listed but not used to infer positions. "
+        "Statements by the politician (official releases, floor remarks, transcripts, interviews) are treated as primary "
+        "evidence; news reports and opinion articles are used only as context and are never attributed to the politician."
+    )
+
+
+def _build_source_log(
+    speeches: list[SpeechCandidateItem], fetched_urls: set[str]
+) -> list[dict[str, Any]]:
+    log: list[dict[str, Any]] = []
+    for sp in speeches[:25]:
+        kind = _kind_of(sp)
+        if sp.url and sp.url in fetched_urls:
+            how = "Full text read and analyzed" + (
+                " as primary evidence" if kind in _PRIMARY_KINDS else " as context"
+            )
+        elif getattr(sp, "full_text", None):
+            how = "Full text provided by source and analyzed"
+        else:
+            how = "Listed for reference only (full text unavailable); not used to infer positions"
+        log.append(
+            {
+                "title": sp.title,
+                "url": sp.url or "",
+                "date": sp.date if sp.date and sp.date != "Unknown" else None,
+                "source_type": kind,
+                "how_used": how,
+            }
+        )
+    return log
+
+
+def _issue_gaps(sections: list[IssueViewSection]) -> list[str]:
+    covered = " ".join(s.heading.casefold() for s in sections)
+    gaps = []
+    for label in _ISSUE_BUCKETS:
+        head = label.split(",")[0].split(" and ")[0].strip().casefold()
+        if head not in covered:
+            gaps.append(
+                f"{label}: insufficient evidence in the retrieved sources to state a position."
+            )
+    return gaps
+
+
 def _build_extractive_issue_sections(
     speaker: str | None,
     speeches: list[SpeechCandidateItem],
     combined_text: str,
     max_sections: int = 6,
+    fetched_urls: set[str] | None = None,
+    doc_texts: dict[str, str] | None = None,
 ) -> tuple[list[IssueViewSection], list[str]]:
-    """Build structured lettered IssueViewSection items and overall_positions when cloud LLMs are offline."""
+    """Offline fallback: build lettered issue sections strictly from sentences in retrieved full texts."""
     who = speaker or "The speaker"
     clean = " ".join(clean_transcript_text(combined_text).split())
     sentences = [
@@ -267,71 +336,85 @@ def _build_extractive_issue_sections(
         for s in _SENTENCE_SPLIT_RE.split(clean)
         if 45 <= len(s.strip()) <= 360 and not _BOILERPLATE_RE.search(s) and "http" not in s.casefold()
     ]
+    fetched = fetched_urls or set()
+    docs = doc_texts or {}
 
-    scored_buckets: list[tuple[int, str, list[str], list[SpeechCandidateItem]]] = []
+    def _hits(text: str, kws: tuple[str, ...]) -> bool:
+        low = text.casefold()
+        return any(re.search(rf"\b{re.escape(kw)}\b", low) for kw in kws)
+
+    scored: list[tuple[int, str, list[str]]] = []
     for topic_label, kws in _ISSUE_BUCKETS.items():
-        matched_sents: list[str] = []
-        hit_count = 0
+        matched: list[str] = []
         for s in sentences:
-            low = s.casefold()
-            if any(re.search(rf"\b{re.escape(kw)}\b", low) for kw in kws):
-                hit_count += 1
-                cleaned_s = s.replace('"', "").replace("“", "").replace("”", "").strip()
-                if cleaned_s not in matched_sents:
-                    matched_sents.append(cleaned_s)
-        matched_speeches: list[SpeechCandidateItem] = []
-        for sp in speeches:
-            blob = f"{sp.title} {sp.summary_snippet or ''}".casefold()
-            if any(re.search(rf"\b{re.escape(kw)}\b", blob) for kw in kws):
-                hit_count += 2
-                matched_speeches.append(sp)
-        if hit_count > 0 and (matched_sents or matched_speeches):
-            scored_buckets.append((hit_count, topic_label, matched_sents[:4], matched_speeches[:3]))
+            if _hits(s, kws):
+                cs = s.replace('"', "").replace("\u201c", "").replace("\u201d", "").strip()
+                if cs not in matched:
+                    matched.append(cs)
+        if matched:
+            scored.append((len(matched), topic_label, matched))
+    scored.sort(key=lambda x: x[0], reverse=True)
 
-    scored_buckets.sort(key=lambda x: x[0], reverse=True)
     sections: list[IssueViewSection] = []
     overall: list[str] = []
     letters = "ABCDEFGH"
-
-    for idx, (_, topic_label, sents, sps) in enumerate(scored_buckets[:max_sections]):
-        letter = letters[idx]
-        lead_focus = topic_label.lower()
-        if sents:
-            thesis = f"In recent public remarks addressing {lead_focus}, {who} emphasizes: {sents[0]}"
-        elif sps:
-            thesis = f"{who} has addressed {lead_focus} across {len(sps)} recent public statement(s), including \"{sps[0].title}\"."
-        else:
-            continue
-
-        args = sents[1:4] if len(sents) > 1 else [
-            clean_transcript_text(sp.summary_snippet or sp.title) for sp in sps[:3]
-        ]
-        examples: list[str] = []
+    for idx, (_, topic_label, matched) in enumerate(scored[:max_sections]):
+        kws = _ISSUE_BUCKETS[topic_label]
+        policies = [s for s in matched if _POLICY_HINT_RE.search(s)][:3]
+        args = [s for s in matched if s not in policies][:4] or matched[:3]
+        evidence: list[EvidenceItem] = []
         urls: list[str] = []
-        for sp in sps[:2]:
-            d_part = f"On {sp.date}, " if sp.date and sp.date != "Unknown" else ""
-            v_part = f" ({sp.venue_or_event})" if sp.venue_or_event else ""
-            snip = clean_transcript_text(sp.summary_snippet or "")
-            detail = f" — {snip}" if snip and snip.casefold() != sp.title.casefold() else ""
-            examples.append(f"{d_part}in \"{sp.title}\"{v_part}{detail}")
+        for sp in speeches:
+            if sp.url not in fetched and not getattr(sp, "full_text", None):
+                continue
+            text = docs.get(sp.url) or getattr(sp, "full_text", None) or ""
+            doc_sents = [
+                x.strip()
+                for x in _SENTENCE_SPLIT_RE.split(" ".join(clean_transcript_text(text).split()))
+                if 45 <= len(x.strip()) <= 320 and _hits(x, kws)
+            ]
+            if not doc_sents:
+                continue
+            kind = _kind_of(sp)
+            evidence.append(
+                EvidenceItem(
+                    date=sp.date if sp.date != "Unknown" else None,
+                    source=f"{sp.venue_or_event or 'Source'} \u2014 {sp.title}",
+                    source_type=kind,
+                    analysis=f"In the retrieved text, {who} states: {doc_sents[0]}",
+                    url=sp.url or None,
+                )
+            )
             if sp.url and sp.url not in urls:
                 urls.append(sp.url)
-
+            if len(evidence) >= 3:
+                break
         sections.append(
             IssueViewSection(
-                heading=f"{letter}. {topic_label}",
-                subtitle="Major recurring theme" if idx == 0 else None,
-                thesis=thesis,
-                main_arguments=[a for a in args if a],
-                dated_examples=examples,
+                heading=f"{letters[idx]}. {topic_label}",
+                subtitle="Most frequently discussed theme" if idx == 0 else None,
+                thesis=f"{who}'s statements on {topic_label.lower()} emphasize: {matched[0]}",
+                main_arguments=args,
+                policies_and_legislation=policies,
+                evidence=evidence,
                 source_urls=urls,
             )
         )
         short_label = topic_label.split(",")[0].split(" and ")[0].strip()
-        summary_point = args[0] if args else thesis
-        overall.append(f"{short_label}: {summary_point}")
-
+        overall.append(f"{short_label}: {args[0]}")
     return sections, overall
+
+
+def _extractive_philosophy(speaker: str | None, sections: list[IssueViewSection]) -> str | None:
+    if not sections:
+        return None
+    who = speaker or "The speaker"
+    topics = ", ".join(s.heading.split(". ", 1)[-1].lower() for s in sections[:3])
+    return (
+        f"In the retrieved material, {who}'s remarks cluster most heavily around {topics}. "
+        "A fuller account of how these positions connect to a broader political philosophy requires the AI "
+        "synthesis step, which was unavailable for this request."
+    )
 
 
 def _estimate_views_from_keyword_context(
@@ -403,6 +486,7 @@ def _coerce_summary_payload(raw: dict[str, Any], schema: type[Any]) -> dict[str,
 
     for list_field in (
         "overall_positions",
+        "evidence_gaps",
         "keyword_patterns",
         "current_event_views",
         "main_themes",
@@ -443,17 +527,54 @@ def _coerce_summary_payload(raw: dict[str, Any], schema: type[Any]) -> dict[str,
             if isinstance(raw_urls, str):
                 raw_urls = [raw_urls]
             urls = [str(u).strip() for u in raw_urls if u is not None and str(u).strip()]
+            raw_pol = sec.get("policies_and_legislation") or sec.get("policies") or []
+            if isinstance(raw_pol, str):
+                raw_pol = [raw_pol]
+            policies = [str(x).strip() for x in raw_pol if x is not None and str(x).strip()]
+            norm_ev: list[dict[str, Any]] = []
+            for ev in sec.get("evidence") or []:
+                if isinstance(ev, str) and ev.strip():
+                    norm_ev.append({"source": "Retrieved source", "analysis": ev.strip()})
+                elif isinstance(ev, dict) and (ev.get("analysis") or ev.get("statement")):
+                    norm_ev.append(
+                        {
+                            "date": str(ev["date"]) if ev.get("date") else None,
+                            "source": str(ev.get("source") or ev.get("venue") or "Retrieved source"),
+                            "source_type": str(ev["source_type"]) if ev.get("source_type") else None,
+                            "analysis": str(ev.get("analysis") or ev.get("statement")),
+                            "url": str(ev["url"]) if ev.get("url") else None,
+                        }
+                    )
             norm_sections.append(
                 {
                     "heading": heading or f"{letters[idx % len(letters)]}. Policy Views",
                     "subtitle": str(sec["subtitle"]).strip() if sec.get("subtitle") else None,
                     "thesis": thesis or (args[0] if args else heading),
                     "main_arguments": args,
+                    "policies_and_legislation": policies,
+                    "evidence": norm_ev,
                     "dated_examples": examples,
                     "source_urls": urls,
                 }
             )
     data["issue_sections"] = norm_sections
+
+    norm_log: list[dict[str, Any]] = []
+    for entry in data.get("source_log") or []:
+        if isinstance(entry, dict) and (entry.get("title") or entry.get("url")):
+            norm_log.append(
+                {
+                    "title": str(entry.get("title") or entry.get("url")),
+                    "url": str(entry.get("url") or ""),
+                    "date": str(entry["date"]) if entry.get("date") else None,
+                    "source_type": str(entry["source_type"]) if entry.get("source_type") else None,
+                    "how_used": str(entry["how_used"]) if entry.get("how_used") else None,
+                }
+            )
+    data["source_log"] = norm_log
+    for text_field in ("philosophy_synthesis", "methodology"):
+        v = data.get(text_field)
+        data[text_field] = str(v).strip() if v and str(v).strip() else None
 
     speaker_name = str(data.get("speaker") or "").strip() or None
     if not data.get("attribution_note") or not str(data.get("attribution_note")).strip():
@@ -762,7 +883,7 @@ class CivicService:
         # Per-model (model_id, max_input_chars, max_output_tokens) tuned below Groq free-tier TPM limits
         # (12k TPM on llama-3.3-70b-versatile, 30k TPM on llama-4-scout, 6k TPM on llama-3.1-8b-instant).
         model_budgets: list[tuple[str, int, int]] = [
-            (primary_model, 17_500, 2900),
+            (primary_model, 17_500, 3300),
         ]
         for fb_model, fb_chars, fb_toks in (
             ("meta-llama/llama-4-scout-17b-16e-instruct", 24_000, 2900),
@@ -772,14 +893,16 @@ class CivicService:
                 model_budgets.append((fb_model, fb_chars, fb_toks))
 
         issue_sec_schema = (
-            '"issue_sections": [{"heading": "A. Economy, inflation, and affordability", '
-            '"subtitle": "Major recurring theme or null", '
-            '"thesis": "1-2 sentence core explanation of what the politician argues on this issue", '
-            '"main_arguments": ["clear third-person policy argument bullet 1", "argument bullet 2", "argument bullet 3"], '
-            '"dated_examples": ["In a Month Day, Year speech/statement/interview at Venue, argued/proposed ... (source domain)"], '
+            '"issue_sections": [{"heading": "A. Healthcare and government programs", '
+            '"subtitle": "string or null", '
+            '"thesis": "central position on this issue, 1-2 sentences; if sources lack evidence write exactly: Insufficient evidence in the retrieved sources to state a position.", '
+            '"main_arguments": ["analytical bullet explaining an argument the politician actually made"], '
+            '"policies_and_legislation": ["specific bill/policy/proposal supported or opposed"], '
+            '"evidence": [{"date": "YYYY-MM-DD", "source": "venue/outlet and title", "source_type": "official government publication|transcript or recording|interview|news report|opinion article", "analysis": "what they said and what it reveals about their position (never a headline)", "url": "https://..."}], '
             '"source_urls": ["https://..."]}], '
-            '"overall_positions": ["Economic policy: Reduce ...", "National security: ..."], '
-            '"attribution_note": "An important distinction: these are [Speaker]\'s stated positions and political/economic arguments (for example, ...), not independently established explanations of every cause.", '
+            '"overall_positions": ["Economic policy: ..."], '
+            '"philosophy_synthesis": "paragraph connecting positions across areas to the broader political philosophy", '
+            '"attribution_note": "neutral note that these are stated positions/arguments, not independently established facts", '
         )
 
         if schema is BroadSpeechSummary:
@@ -842,13 +965,16 @@ class CivicService:
                             {
                                 "role": "system",
                                 "content": (
-                                    "You are a strictly neutral, non-partisan civic policy analyst. "
-                                    "Organize the politician's views on current events into thorough, well-structured "
-                                    "lettered issue sections (A., B., C., D., E., F....) with a clear thesis sentence, "
-                                    "bulleted main arguments synthesized from their substantive remarks on each topic, "
-                                    "and specific dated speech/statement/interview examples with venue/source attribution. "
-                                    "Never dump raw unedited transcript noise, navigation text, or bare speech titles as views. "
-                                    "Always distinguish stated political/economic arguments from independently established facts. "
+                                    "You are a strictly neutral, non-partisan political research analyst writing a briefing. "
+                                    "Organize the politician's positions into lettered policy categories. For each: state the central "
+                                    "position, explain main arguments as analytical bullets, name specific bills/policies supported or opposed, "
+                                    "and cite dated evidence naming the source and its type (official publication, transcript, interview, "
+                                    "news report, opinion article), analyzing what the politician ACTUALLY said. "
+                                    "Never repeat article headlines or search-result blurbs, never attribute a journalist's or "
+                                    "columnist's opinion or headline to the politician, and never infer a position from a source that "
+                                    "merely mentions them. If evidence for a category is missing, say so explicitly instead of inventing a position. "
+                                    "Prefer material from the last 3-6 months. Never output navigation text or transcript noise. "
+                                    "Always distinguish stated arguments from independently established facts. "
                                     "Return ONLY valid JSON matching:\n"
                                     f"{template}"
                                 ),
@@ -910,6 +1036,24 @@ class CivicService:
         except Exception:
             return None
         return None
+
+    @staticmethod
+    def _finalize_briefing(
+        summary: Any, speeches: list[SpeechCandidateItem], transcripts: list[dict[str, str]]
+    ) -> None:
+        """Fill deterministic briefing sections (source log, methodology, evidence gaps) the LLM may omit."""
+        fetched = {t["url"] for t in transcripts if t.get("url")}
+        if not getattr(summary, "source_log", None):
+            summary.source_log = [SourceLogEntry(**e) for e in _build_source_log(speeches, fetched)]
+        if not getattr(summary, "methodology", None):
+            n_full = len(fetched) + sum(1 for sp in speeches if getattr(sp, "full_text", None) and sp.url not in fetched)
+            summary.methodology = _default_methodology(getattr(summary, "speaker", None), len(speeches), n_full)
+        if not getattr(summary, "evidence_gaps", None):
+            summary.evidence_gaps = [
+                f"{s.heading.split('. ', 1)[-1]}: insufficient evidence in the retrieved sources to state a position."
+                for s in summary.issue_sections
+                if s.thesis.casefold().startswith("insufficient evidence")
+            ]
 
     def _extractive_speech_summary(
         self,
@@ -1002,8 +1146,11 @@ class CivicService:
         overview = hf_paragraph or _compose_views_paragraph(
             q.speaker, sentences, [s.title for s in ordered if s.title]
         )
+        fetched_urls = {t["url"] for t in transcripts if t.get("url")}
+        doc_texts = {t["url"]: (t.get("full_text") or "") for t in transcripts if t.get("url")}
         sections, overall = _build_extractive_issue_sections(
-            q.speaker, ordered, rich_text, max_sections=6
+            q.speaker, ordered, combined_text, max_sections=6,
+            fetched_urls=fetched_urls, doc_texts=doc_texts,
         )
         url_by_excerpt = [
             (clean_transcript_text(t.get("full_text") or t.get("excerpt") or ""), t.get("url"))
@@ -1056,6 +1203,10 @@ class CivicService:
             issue_sections=sections,
             overall_positions=overall,
             attribution_note=_default_attribution_note(q.speaker),
+            philosophy_synthesis=_extractive_philosophy(q.speaker, sections),
+            evidence_gaps=_issue_gaps(sections),
+            methodology=_default_methodology(q.speaker, len(ordered), len(fetched_urls)),
+            source_log=[SourceLogEntry(**e) for e in _build_source_log(ordered, fetched_urls)],
             keyword_patterns=_extract_keyword_patterns(rich_text),
             current_event_views=_estimate_views_from_keyword_context(rich_text, q.speaker),
             main_themes=[s.title for s in ordered[:6]],
@@ -1205,7 +1356,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech:v6",
+            "speech:v7",
             cache_key,
             self.default_ttl,
             _compute,
@@ -1511,7 +1662,7 @@ class CivicService:
                     "title": item.title,
                     "date": item.date,
                     "url": item.url,
-                    "full_text": clean_transcript_text(ft)[:3600],
+                    "full_text": clean_transcript_text(ft)[:2400],
                 }
             url = (item.url or "").strip()
             if not url or "news.google.com/rss/articles/" in url.casefold():
@@ -1521,14 +1672,15 @@ class CivicService:
                 cleaned = clean_transcript_text(txt)
                 if len(cleaned) < 80:
                     return None
-                return {"title": item.title, "date": item.date, "url": url, "full_text": cleaned[:3600]}
+                return {"title": item.title, "date": item.date, "url": url, "full_text": cleaned[:2400]}
             except Exception:
                 return None
 
         async def _compute() -> dict[str, Any]:
             prioritized = sorted(speeches, key=_fulltext_priority)
-            fetched = await asyncio.gather(*(_fetch_one(s) for s in prioritized[:6]))
+            fetched = await asyncio.gather(*(_fetch_one(s) for s in prioritized[:8]))
             transcripts = [f for f in fetched if f is not None]
+            fetched_urls_all = {t["url"] for t in transcripts if t.get("url")}
             gemini_err: str | None = None
             ordered = sort_speeches_newest_first(speeches)
             speech_meta = [
@@ -1537,35 +1689,33 @@ class CivicService:
                     "date": s.date,
                     "venue": s.venue_or_event,
                     "url": s.url,
-                    "snippet": clean_transcript_text(s.summary_snippet or "")[:300],
+                    "kind": _kind_of(s),
+                    "snippet_only": not (s.url in fetched_urls_all or getattr(s, "full_text", None)),
                 }
                 for s in ordered[:12]
             ]
             topic_line = f"Focus especially on: {q.topic}.\n" if q.topic else ""
             groq_prompt = (
-                f"Synthesize {q.speaker}'s views on current events and policy priorities across ALL retrieved "
-                "speeches, official floor statements, interviews, and releases below.\n"
+                f"Write a neutral political research briefing on {q.speaker} from the source material below.\n"
                 f"{topic_line}"
-                "Required structure:\n"
-                "1. `issue_sections`: Organize their views on current events into 4 to 7 thorough, lettered thematic "
-                "sections (e.g., 'A. Economy, inflation, and affordability', 'B. Government spending and national debt', "
-                "'C. Immigration, elections, and election security', 'D. Foreign policy: ...', 'E. Healthcare and government programs', "
-                "'F. Government accountability and congressional reform', plus any state-specific or recurring legislative priority 'G. ...' "
-                "supported by the records). For EACH section provide:\n"
-                "   - `heading`: Lettered category title ('A. ...')\n"
-                "   - `subtitle`: Optional short theme note (e.g., 'Major recurring theme' or null)\n"
-                "   - `thesis`: 1-2 sentence lead statement explaining what the politician argues on that topic\n"
-                "   - `main_arguments`: 3-5 clear, substantive bullets explaining their arguments, legislation supported, and reasoning "
-                "(synthesized from their responses on that topic — NEVER raw transcript noise or bare headlines)\n"
-                "   - `dated_examples`: 1-2 specific dated speech, floor remark, interview, or statement citations naming the date, venue/outlet, and what they proposed or argued\n"
-                "   - `source_urls`: Matching URLs from the speech records below\n"
-                "2. `overall_positions`: 4-6 concise labeled takeaways summarizing consistent political priorities across speeches "
-                "(e.g., 'Economic policy: Reduce government spending, lower regulations, and encourage private-sector job creation.').\n"
-                "3. `attribution_note`: A neutral 2-sentence distinction clarifying that these are the politician's stated positions "
-                "and political/economic arguments (giving a specific example from their claims), not independently established explanations of every cause.\n"
-                "4. `overview`: A concise 1-paragraph executive summary of their overall platform, plus `claims_and_quotes` and `sources`.\n\n"
-                f"Speech & release records ({len(speech_meta)}):\n{json.dumps(speech_meta, ensure_ascii=False)[:4200]}\n\n"
-                f"Cleaned speech/release texts ({len(transcripts)}):\n{json.dumps(transcripts, ensure_ascii=False)[:11500]}"
+                "Fields to populate:\n"
+                "- `overview`: Executive Overview, one concise paragraph naming their major priorities and recurring arguments.\n"
+                "- `issue_sections`: lettered categories (A., B., ...) chosen from: Healthcare and government programs; "
+                "Economy, inflation, and affordability; Immigration and election security; Foreign policy and national security; "
+                "Government accountability and congressional reform; Energy, climate, and infrastructure (add others only if the sources "
+                "support them). For each: `thesis` = central position; `main_arguments` = analytical bullets; "
+                "`policies_and_legislation` = specific bills/policies/proposals supported or opposed; `evidence` = 1-3 items each with "
+                "date, source (venue + title), source_type, an `analysis` of what the politician actually said and what it reveals, and url. "
+                "If the texts lack evidence for a category, still list it with thesis exactly "
+                "'Insufficient evidence in the retrieved sources to state a position.' and no invented content.\n"
+                "- `overall_positions`: 4-6 'Label: priority' items; `philosophy_synthesis`: a paragraph on how the positions connect to "
+                "their broader political philosophy; `attribution_note`.\n"
+                "Rules: Treat the politician's own words (official releases, floor remarks, transcripts, interviews) as primary evidence; "
+                "use news only as context. Do not copy headlines or snippets. Do not attribute a headline or a journalist's/columnist's "
+                "opinion to the politician. Do not infer a position from items marked 'snippet only'. Prefer the most recent material. "
+                "Avoid repeating the same point across categories.\n\n"
+                f"Source list ({len(speech_meta)}; kind in brackets):\n{json.dumps(speech_meta, ensure_ascii=False)[:3800]}\n\n"
+                f"Full texts read ({len(transcripts)}):\n{json.dumps(transcripts, ensure_ascii=False)[:11800]}"
             )
 
             tried_groq = False
@@ -1576,6 +1726,7 @@ class CivicService:
                     groq_res.speeches_covered = sort_speeches_newest_first(
                         groq_res.speeches_covered or ordered
                     )
+                    self._finalize_briefing(groq_res, ordered, transcripts)
                     return {
                         "summary": groq_res.model_dump(),
                         "speeches_count": len(speeches),
@@ -1596,6 +1747,7 @@ class CivicService:
                         ),
                         timeout=25.0,
                     )
+                    self._finalize_briefing(summary, ordered, transcripts)
                     return {
                         "summary": summary.model_dump(),
                         "speeches_count": len(speeches),
@@ -1612,6 +1764,7 @@ class CivicService:
                     groq_res.speeches_covered = sort_speeches_newest_first(
                         groq_res.speeches_covered or ordered
                     )
+                    self._finalize_briefing(groq_res, ordered, transcripts)
                     if gemini_err:
                         groq_res.omissions_and_caveats.append(
                             f"Synthesized via Groq API after Gemini error ({gemini_err})."
@@ -1646,7 +1799,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech_broad:v7",
+            "speech_broad:v8",
             cache_key,
             self.default_ttl,
             _compute,
