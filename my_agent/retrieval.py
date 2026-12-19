@@ -1118,6 +1118,30 @@ async def _fetch_internet_archive_full_text(client: httpx.AsyncClient, url: str)
 
 
 async def fetch_speech_text(client: httpx.AsyncClient, url: str) -> str:
+    """Fetch speech text directly; fall back to the keyless Jina Reader for blocked or JS-rendered pages."""
+    try:
+        return await _fetch_speech_text_direct(client, url)
+    except (ValueError, httpx.HTTPError) as direct_exc:
+        host = (urlparse(url).hostname or "").casefold()
+        if host.endswith("archive.org") or host.endswith("wikisource.org"):
+            raise
+        try:
+            await _validate_public_url(url)
+            resp = await client.get(
+                f"https://r.jina.ai/{url}",
+                headers={"User-Agent": "CivicBrief/2.5", "Accept": "text/plain"},
+                timeout=9.0,
+            )
+            resp.raise_for_status()
+            cleaned = clean_transcript_text(resp.text[:MAX_SPEECH_HTML_BYTES])
+            if len(cleaned) >= 200:
+                return cleaned[:MAX_SPEECH_TEXT_CHARS]
+        except Exception:
+            pass
+        raise direct_exc
+
+
+async def _fetch_speech_text_direct(client: httpx.AsyncClient, url: str) -> str:
     """Fetch a public speech webpage or plain-text transcript with SSRF and size protections."""
     ws_text = await _fetch_wikisource_full_text(client, url)
     if ws_text:
@@ -1751,6 +1775,79 @@ async def _fetch_google_news_speeches(
     return (direct + other)[:limit], None
 
 
+_OPINION_RE = re.compile(r"\b(opinion|op-ed|editorial|column|commentary|analysis)\b", re.IGNORECASE)
+_INTERVIEW_RE = re.compile(r"\b(interview|sits down|joins|town hall|press conference|q&a|fox|cnn|msnbc|nbc|abc|cbs|npr)\b", re.IGNORECASE)
+
+
+def classify_source_kind(url: str, venue: str = "", title: str = "") -> str:
+    """Label a source as official publication, transcript/recording, interview, opinion, or news report."""
+    host = (urlparse(url or "").hostname or "").casefold()
+    blob = f"{venue} {title}"
+    if host.endswith(".gov") or host.endswith(".mil") or "govinfo" in host or host.endswith("digitaldemocracy.org"):
+        return "official government publication"
+    if host.endswith("c-span.org") or host.endswith("archive.org") or host.endswith("wikisource.org") or host.endswith("youtube.com"):
+        return "transcript or recording"
+    if _OPINION_RE.search(blob):
+        return "opinion article"
+    if _INTERVIEW_RE.search(blob):
+        return "interview"
+    return "news report"
+
+
+async def _fetch_tavily_speeches(
+    client: httpx.AsyncClient,
+    speaker: str,
+    topic: str | None,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Optional (TAVILY_API_KEY): recent web search returning cleaned full page text of speeches/interviews."""
+    api_key = get_secret("TAVILY_API_KEY")
+    if not api_key:
+        return [], None
+    start = (datetime.date.today() - datetime.timedelta(days=183)).isoformat()
+    topic_part = f" {topic.strip()}" if topic else ""
+    payload = {
+        "query": f'"{speaker}"{topic_part} speech OR remarks OR floor statement OR interview transcript',
+        "search_depth": "advanced",
+        "max_results": min(max(limit, 5), 10),
+        "include_raw_content": True,
+        "start_date": start,
+    }
+    try:
+        resp = await client.post(
+            "https://api.tavily.com/search",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=12.0,
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+    except (httpx.HTTPError, ValueError) as exc:
+        return [], f"Tavily search unavailable ({type(exc).__name__})"
+
+    items: list[dict[str, Any]] = []
+    for r in results:
+        url = (r.get("url") or "").strip()
+        title = clean_transcript_text(r.get("title") or "")
+        raw = clean_transcript_text(r.get("raw_content") or r.get("content") or "")
+        if not url or not title or not (_name_matches(speaker, title) or _name_matches(speaker, raw[:4000])):
+            continue
+        pub = _normalize_date_str(r.get("published_date"))
+        host = (urlparse(url).hostname or "").removeprefix("www.")
+        items.append(
+            {
+                "title": title,
+                "date": pub,
+                "venue_or_event": host,
+                "url": url,
+                "summary_snippet": (clean_transcript_text(r.get("content") or ""))[:300] or None,
+                "full_text": raw[:MAX_SPEECH_TEXT_CHARS] if len(raw) >= 300 else None,
+                "source": "Tavily Search",
+            }
+        )
+    return items[:limit], None
+
+
 _DD_SUPPORTED_STATES = {"ca", "hi"}
 
 
@@ -1858,6 +1955,7 @@ async def fetch_official_speeches(
             _fetch_digital_democracy_speeches(client, clean_speaker, state, topic, limit),
             _fetch_official_gov_rss_speeches(client, clean_speaker, topic, min(limit, 8)),
             _fetch_bing_news_speeches(client, clean_speaker, topic, min(limit, 6)),
+            _fetch_tavily_speeches(client, clean_speaker, topic, min(limit, 8)),
             _fetch_wikisource_speeches(client, clean_speaker, topic, min(limit, 4)),
             _fetch_internet_archive_speeches(client, clean_speaker, topic, min(limit, 4)),
         ]
@@ -1887,6 +1985,7 @@ async def fetch_official_speeches(
                 src = item.pop("source", None)
                 if src and src not in sources_used:
                     sources_used.append(src)
+                item.setdefault("source_kind", classify_source_kind(url, item.get("venue_or_event") or "", item.get("title") or ""))
                 speeches.append(item)
 
         return {
@@ -1896,7 +1995,7 @@ async def fetch_official_speeches(
         }
 
     result, _ = await cache.get_or_compute(
-        "speech_api:v6",
+        "speech_api:v7",
         cache_key,
         RECORDS_TTL_SECONDS,
         _load,
