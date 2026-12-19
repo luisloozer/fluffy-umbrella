@@ -285,6 +285,29 @@ class SpeechClaim(BaseModel):
     source_url: str | None = None
 
 
+class EvidenceItem(BaseModel):
+    date: str | None = None
+    source: str = Field(description="Venue/outlet and title of the original statement or source.")
+    source_type: str | None = Field(
+        default=None,
+        description="official government publication | transcript or recording | interview | news report | opinion article",
+    )
+    analysis: str = Field(
+        description="What the politician actually said or did and what it reveals about their position (not a headline)."
+    )
+    url: str | None = None
+
+
+class SourceLogEntry(BaseModel):
+    title: str
+    url: str = ""
+    date: str | None = None
+    source_type: str | None = None
+    how_used: str | None = Field(
+        default=None, description="Briefly how this source was used (primary evidence, context, or not used)."
+    )
+
+
 class IssueViewSection(BaseModel):
     heading: str = Field(
         description="Lettered topic heading, e.g. 'A. Economy, inflation, and affordability'."
@@ -299,6 +322,14 @@ class IssueViewSection(BaseModel):
     main_arguments: list[str] = Field(
         default_factory=list,
         description="Bullet points summarizing their main arguments, policy positions, or sub-topic stances.",
+    )
+    policies_and_legislation: list[str] = Field(
+        default_factory=list,
+        description="Specific bills, policies, or proposals the politician supports or opposes on this issue.",
+    )
+    evidence: list[EvidenceItem] = Field(
+        default_factory=list,
+        description="Dated, source-typed statements demonstrating the position, each with analysis.",
     )
     dated_examples: list[str] = Field(
         default_factory=list,
@@ -324,6 +355,16 @@ class SpeechSummary(BaseModel):
         default=None,
         description="Neutrality distinction clarifying that these are stated political/economic arguments rather than independently established causal facts.",
     )
+    philosophy_synthesis: str | None = Field(
+        default=None,
+        description="Paragraph explaining how positions across policy areas connect to the broader political philosophy.",
+    )
+    evidence_gaps: list[str] = Field(
+        default_factory=list,
+        description="Policy categories with insufficient evidence in the retrieved sources.",
+    )
+    methodology: str | None = Field(default=None, description="How the information was collected and used.")
+    source_log: list[SourceLogEntry] = Field(default_factory=list)
     keyword_patterns: list[str] = Field(
         default_factory=list,
         description="Patterns in recurring keywords, phrases, and framing the speaker uses for specific issues.",
@@ -348,6 +389,10 @@ class SpeechCandidateItem(BaseModel):
     full_text: str | None = Field(
         default=None,
         description="Optional full transcript text when provided directly by an API (e.g. Digital Democracy).",
+    )
+    source_kind: str | None = Field(
+        default=None,
+        description="official government publication | transcript or recording | interview | news report | opinion article",
     )
 
     @model_validator(mode="before")
@@ -399,6 +444,16 @@ class BroadSpeechSummary(BaseModel):
         default=None,
         description="Neutrality distinction clarifying that these are stated political/economic arguments rather than independently established causal facts.",
     )
+    philosophy_synthesis: str | None = Field(
+        default=None,
+        description="Paragraph explaining how positions across policy areas connect to the broader political philosophy.",
+    )
+    evidence_gaps: list[str] = Field(
+        default_factory=list,
+        description="Policy categories with insufficient evidence in the retrieved sources.",
+    )
+    methodology: str | None = Field(default=None, description="How the information was collected and used.")
+    source_log: list[SourceLogEntry] = Field(default_factory=list)
     keyword_patterns: list[str] = Field(
         default_factory=list,
         description="Patterns in recurring keywords, phrases, and framing the politician uses across speeches for specific issues.",
