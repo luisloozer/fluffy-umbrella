@@ -35,7 +35,7 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_runtime(runtime_version: str = "2026-12-18-v14") -> tuple[AsyncLoopRunner, CivicService]:
+def get_runtime(runtime_version: str = "2026-12-18-v15") -> tuple[AsyncLoopRunner, CivicService]:
     runner = AsyncLoopRunner()
     service = CivicService()
     runner.run(service.startup())
@@ -292,107 +292,120 @@ def _format_source_badges(urls: list[str]) -> str:
 
 
 def _render_speech_summary_output(raw_summary: dict[str, Any], active_lang: str, *, is_broad: bool = False) -> None:
-    """Render either a single-speech summary or a Broad Summary across multiple speeches."""
+    """Render a political research briefing for a single speech or a Broad Summary across speeches."""
     summary = _translate_payload(raw_summary, active_lang)
     issue_sections = summary.get("issue_sections") or []
     overall_positions = summary.get("overall_positions") or []
-    attribution_note = summary.get("attribution_note")
 
-    if summary.get("overview"):
-        st.markdown("### Executive Overview" if issue_sections else ("### Broad Summary Overview" if is_broad else "### Overview"))
-        st.write(summary.get("overview", ""))
+    st.markdown("## Executive Overview")
+    st.write(summary.get("overview", ""))
 
+    st.markdown("## 1. Views on Current Events")
     if issue_sections:
-        st.markdown("### 1. Views on Current Events")
         for sec in issue_sections:
-            st.markdown(f"#### {sec.get('heading', 'Policy Area')}")
+            st.markdown(f"### {sec.get('heading', 'Policy Area')}")
             if sec.get("subtitle"):
                 st.caption(sec["subtitle"])
-            if sec.get("thesis"):
-                st.write(sec["thesis"])
+            thesis = sec.get("thesis") or ""
+            if thesis.casefold().startswith("insufficient evidence"):
+                st.warning(thesis)
+                continue
+            st.markdown(f"**Central position:** {thesis}")
             args = sec.get("main_arguments") or []
             if args:
-                st.markdown("**Main arguments and positions:**")
+                st.markdown("**Main arguments:**")
                 for arg in args:
                     st.markdown(f"- {arg}")
-            examples = sec.get("dated_examples") or []
-            badges = _format_source_badges(sec.get("source_urls") or [])
-            for idx, ex in enumerate(examples):
-                suffix = f" ({badges})" if (badges and idx == len(examples) - 1) else ""
-                st.markdown(f"{ex}{suffix}")
-            if not examples and badges:
-                st.caption(f"Sources: {badges}")
+            pols = sec.get("policies_and_legislation") or []
+            if pols:
+                st.markdown("**Policies, legislation, and proposals:**")
+                for pol in pols:
+                    st.markdown(f"- {pol}")
+            evidence = sec.get("evidence") or []
+            if evidence:
+                st.markdown("**Evidence from statements:**")
+                for ev in evidence:
+                    when = f"**{ev['date']}** \u00b7 " if ev.get("date") else ""
+                    kind = f" *({ev['source_type']})*" if ev.get("source_type") else ""
+                    link = f" [[source]({ev['url']})]" if ev.get("url") else ""
+                    st.markdown(f"- {when}{ev.get('source', 'Source')}{kind}: {ev.get('analysis', '')}{link}")
+            else:
+                badges = _format_source_badges(sec.get("source_urls") or [])
+                for ex in sec.get("dated_examples") or []:
+                    st.markdown(f"- {ex}")
+                if badges:
+                    st.caption(f"Sources: {badges}")
     elif summary.get("current_event_views"):
-        st.markdown("### Views on Current Events")
         for view in summary["current_event_views"]:
             st.markdown(f"- {view}")
+    else:
+        st.info("Insufficient evidence in the retrieved sources to state positions on current events.")
 
+    gaps = summary.get("evidence_gaps") or []
+    if gaps:
+        with st.expander(f"Categories with insufficient evidence ({len(gaps)})", expanded=False):
+            for g in gaps:
+                st.markdown(f"- {g}")
+
+    st.markdown("## 2. Overall Summary of Political Positions")
     if overall_positions:
-        heading_num = "2. " if issue_sections else ""
-        st.markdown(f"### {heading_num}Overall Summary of Political Positions")
-        st.write("Looking across these recent speeches, statements, and interviews, several consistent priorities emerge:")
         for idx, pos in enumerate(overall_positions, start=1):
             if ":" in pos:
                 label, rest = pos.split(":", 1)
                 st.markdown(f"{idx}. **{label.strip()}:** {rest.strip()}")
             else:
                 st.markdown(f"{idx}. {pos}")
-
-    if attribution_note:
-        st.info(attribution_note)
+    if summary.get("philosophy_synthesis"):
+        st.write(summary["philosophy_synthesis"])
+    if summary.get("attribution_note"):
+        st.info(summary["attribution_note"])
 
     if summary.get("claims_and_quotes"):
-        with st.expander(f"Main Claims & Verbatim Quotes ({len(summary['claims_and_quotes'])})", expanded=not bool(issue_sections)):
+        with st.expander(f"Main Claims & Verbatim Quotes ({len(summary['claims_and_quotes'])})", expanded=False):
             for item in summary["claims_and_quotes"]:
                 st.markdown(f"- `{item['kind']}` **{item['claim']}**")
                 if item.get("quote"):
-                    st.caption(f"Quote: “{item['quote']}”")
+                    st.caption(f"Quote: \u201c{item['quote']}\u201d")
                 if item.get("verification_context"):
                     ctx = item["verification_context"]
                     url = f" ([source]({item['source_url']}))" if item.get("source_url") else ""
                     st.markdown(f"  - Context: {ctx}{url}")
 
-    themes = summary.get("main_themes") or []
-    proposals = summary.get("policy_proposals") or []
-    if themes or proposals:
-        with st.expander("Recurring Themes & Legislative Proposals", expanded=False):
-            c1, c2 = st.columns(2)
-            with c1:
-                st.markdown("**Main Themes**")
-                for t in themes:
-                    st.markdown(f"- {t}")
-            with c2:
-                st.markdown("**Policy Proposals**")
-                for p in proposals:
-                    st.markdown(f"- {p}")
-
     if is_broad and summary.get("evolution_or_consistency"):
-        st.markdown("**Consistency & Shifts Across Speeches**")
-        for item in summary["evolution_or_consistency"]:
-            st.markdown(f"- {item}")
+        with st.expander("Consistency & Shifts Across Speeches", expanded=False):
+            for item in summary["evolution_or_consistency"]:
+                st.markdown(f"- {item}")
 
-    if is_broad and summary.get("speeches_covered"):
+    st.markdown("## 3. Research Methodology and Sources")
+    if summary.get("methodology"):
+        st.write(summary["methodology"])
+    source_log = summary.get("source_log") or []
+    if source_log:
+        st.markdown(f"**Sources consulted ({len(source_log)}):**")
+        for e in source_log:
+            title = e.get("title") or "Source"
+            link = f"[{title}]({e['url']})" if e.get("url") else title
+            date = f"**{e['date']}** \u00b7 " if e.get("date") else ""
+            kind = f" \u2014 *{e['source_type']}*" if e.get("source_type") else ""
+            used = f". {e['how_used']}." if e.get("how_used") else ""
+            st.markdown(f"- {date}{link}{kind}{used}")
+    if is_broad and summary.get("speeches_covered") and not source_log:
         grouped = group_speeches_within_24h(summary["speeches_covered"])
-        with st.expander(
-            f"Speeches Included ({len(summary['speeches_covered'])} across {len(grouped)} time categories, 24h grouped)",
-            expanded=False,
-        ):
-            for grp in grouped:
-                if grp["is_grouped_24h"]:
-                    st.markdown(f"**{grp['label']}**")
-                for sp in grp["speeches"]:
-                    venue = f" — {sp['venue_or_event']}" if sp.get("venue_or_event") else ""
-                    url = sp.get("url") or ""
-                    title = sp.get("title", "Speech")
-                    link_md = f"[{title}]({url})" if url else title
-                    st.markdown(f"- **{sp.get('date', 'Unknown')}** · {link_md}{venue}")
-
+        st.markdown(f"**Speeches included ({len(summary['speeches_covered'])} across {len(grouped)} time categories, 24h grouped):**")
+        for grp in grouped:
+            if grp["is_grouped_24h"]:
+                st.markdown(f"*{grp['label']}*")
+            for sp in grp["speeches"]:
+                url = sp.get("url") or ""
+                title = sp.get("title", "Speech")
+                link_md = f"[{title}]({url})" if url else title
+                st.markdown(f"- **{sp.get('date', 'Unknown')}** \u00b7 {link_md}")
     if summary.get("omissions_and_caveats"):
-        with st.expander("Methodology & Provider Notes", expanded=False):
-            for o in summary["omissions_and_caveats"]:
-                st.markdown(f"- {o}")
-
-    _render_sources(summary.get("sources", []))
+        st.markdown("**Provider notes & caveats:**")
+        for o in summary["omissions_and_caveats"]:
+            st.markdown(f"- {o}")
+    if not source_log:
+        _render_sources(summary.get("sources", []))
 
 
 def _build_metadata_fallback_summary(
