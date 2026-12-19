@@ -76,4 +76,3 @@ def get_federal_register_document(document_number: str, max_chars: int = 30000) 
         }
     except Exception as e:
         return {"status": "error", "message": f"Federal Register request failed ({type(e).__name__})"}
-

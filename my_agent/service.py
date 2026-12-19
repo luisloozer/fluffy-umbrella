@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import concurrent.futures
@@ -42,6 +42,7 @@ if __package__:
         CandidateQuery,
         CivicAssistantRequest,
         ComparisonRequest,
+        CandidateReport,
         ComparisonSynthesis,
         CurrentEventViewsQuery,
         CurrentEventViewsReport,
@@ -89,6 +90,7 @@ else:
         CandidateQuery,
         CivicAssistantRequest,
         ComparisonRequest,
+        CandidateReport,
         ComparisonSynthesis,
         CurrentEventViewsQuery,
         CurrentEventViewsReport,
@@ -122,14 +124,14 @@ def _describe_exception(exc: Exception) -> str:
     code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
     if code == 429 or "429" in str(exc) or "resource_exhausted" in str(exc).casefold():
         return (
-            "Gemini API quota or rate limit exceeded (HTTP 429) — wait ~30–60s or check "
+            "Gemini API quota or rate limit exceeded (HTTP 429) â€” wait ~30â€“60s or check "
             "your Google AI Studio quota/billing"
         )
     if code in (401, 403):
         return f"Gemini API authentication/permission failed (HTTP {code})"
     if code == 404:
         return (
-            "configured Gemini model was not found (HTTP 404) — check GEMINI_MODEL "
+            "configured Gemini model was not found (HTTP 404) â€” check GEMINI_MODEL "
             "(recommended: gemini-3.8-flash)"
         )
     if code == 400:
@@ -459,7 +461,7 @@ def _estimate_views_from_keyword_context(
                     nxt = sentences[idx + 1]
                     if not _BOILERPLATE_RE.search(nxt):
                         after = f"{after} {nxt}".strip()
-                after_clean = after.replace('"', "").replace("“", "").replace("”", "").replace("'", "'").strip()
+                after_clean = after.replace('"', "").replace("â€œ", "").replace("â€", "").replace("'", "'").strip()
                 best = after_clean[:280].rstrip(" ,;:-")
                 best_score = score
         if best:
@@ -483,7 +485,7 @@ def _extract_keyword_patterns(text: str, max_issues: int = 5) -> list[str]:
             hits.sort(key=lambda x: x[1], reverse=True)
             total = sum(c for _, c in hits)
             top_words = ", ".join(f"'{kw}' ({c}x)" for kw, c in hits[:4])
-            found.append((total, f"{issue} — recurring terms: {top_words}"))
+            found.append((total, f"{issue} â€” recurring terms: {top_words}"))
     found.sort(key=lambda x: x[0], reverse=True)
     return [line for _, line in found[:max_issues]]
 
@@ -861,22 +863,38 @@ class CivicService:
                 "report": None,
                 "notice": "Records are possible matches, not verified ballot eligibility.",
             }
-            if self.engine is None:
-                result["notice"] += " Gemini key not configured; showing retrieval results only."
-                return result
-            try:
-                report = await self.engine.research_candidate(q, official)
-                result["report"] = report.model_dump()
-            except Exception:
-                result["notice"] += " AI research failed; check model configuration and quotas."
+            report = None
+            if get_secret('GROQ_API_KEY'):
+                try:
+                    speech_res = await fetch_official_speeches(http, self.cache, q.name, state=q.state, office=q.office, topic=q.topic, limit=6)
+                    evidence = []
+                    for item in speech_res.get('speeches', [])[:4]:
+                        url = item.get('url')
+                        if not url:
+                            continue
+                        try:
+                            text = await asyncio.wait_for(fetch_speech_text(http, url), timeout=15.0)
+                            if len(text.strip()) >= 200:
+                                evidence.append(dict(title=item.get('title'), url=url, date=item.get('date'), text=text[:2200]))
+                        except Exception as exc:
+                            print('[Candidate evidence]', url, type(exc).__name__)
+                    prompt = 'Create a neutral CandidateReport using ONLY the supplied evidence. Attribute statements to their sources. Do not infer policy positions from party, headlines or missing evidence. Do not rank or recommend politicians. Use only supplied source URLs. Explicitly identify evidence gaps. Candidate: ' + q.model_dump_json() + '\nDocumentary evidence: ' + json.dumps(evidence, ensure_ascii=False) + '\nOfficial records: ' + json.dumps(official, ensure_ascii=False)[:4500]
+                    report = await self._groq_summarize_schema(prompt, CandidateReport)
+                except Exception as exc:
+                    print('[Candidate Groq]', q.name, _describe_exception(exc))
+            if report is None and self.engine is not None:
+                try:
+                    report = await asyncio.wait_for(self.engine.research_candidate(q, official), timeout=25.0)
+                except Exception as exc:
+                    print('[Candidate Gemini]', q.name, _describe_exception(exc))
+            if report is not None:
+                result['report'] = report.model_dump()
+            else:
+                result['notice'] += ' AI research failed; insufficient evidence or provider unavailable.'
             return result
 
         data, cached = await self.cache.get_or_compute(
-            "research:v2",
-            key,
-            self.default_ttl,
-            _compute,
-            should_cache=lambda v: bool(v.get("report")),
+            "candidate_research:v2", key, self.default_ttl, _compute, should_cache=lambda v: v.get('report') is not None
         )
         return {**data, "cached": cached}
 
@@ -968,7 +986,7 @@ class CivicService:
             template = (
                 '{"speaker": "string", "overview": "concise 1-paragraph executive summary of their core political views", '
                 + issue_sec_schema
-                + '"current_event_views": ["Topic: synthesized third-person view — NOT a raw quote"], '
+                + '"current_event_views": ["Topic: synthesized third-person view â€” NOT a raw quote"], '
                 '"main_themes": ["string"], "policy_proposals": ["string"], '
                 '"evolution_or_consistency": ["string"], '
                 '"claims_and_quotes": [{"claim": "string", "kind": "verifiable_fact_claim|policy_proposal|opinion_or_rhetoric", "quote": "short verbatim quote or null"}], '
@@ -985,6 +1003,8 @@ class CivicService:
                 '"missing_evidence": ["string"], '
                 '"sources": [{"title": "string", "url": "string", "date": "YYYY-MM-DD or null", "source_type": "speech_or_statement"}]}'
             )
+        elif schema is CandidateReport:
+            template = json.dumps(CandidateReport.model_json_schema(), ensure_ascii=False)
         elif schema is ComparisonSynthesis:
             template = (
                 '{"overview": "balanced paragraph comparing each politician\'s stated priorities and arguments", '
@@ -997,7 +1017,7 @@ class CivicService:
                 '{"speaker": "string or null", "title": "string or null", "date": "string or null", '
                 '"overview": "4-6 sentence cohesive paragraph stating their actual views and arguments", '
                 + issue_sec_schema
-                + '"current_event_views": ["Topic: synthesized third-person view — NOT a raw quote"], '
+                + '"current_event_views": ["Topic: synthesized third-person view â€” NOT a raw quote"], '
                 '"main_themes": ["string"], "policy_proposals": ["string"], '
                 '"claims_and_quotes": [{"claim": "string", "kind": "verifiable_fact_claim|policy_proposal|opinion_or_rhetoric", "quote": "short verbatim quote or null"}], '
                 '"omissions_and_caveats": ["string"], '
@@ -1292,26 +1312,33 @@ class CivicService:
         elif not speech_text and not q.speech_url:
             scrape_error = ServiceError(400, "No speech URL provided.")
 
+        # If we got only a tiny/empty extract, prefer grounded search fallback over a bad "summary".
+        if scrape_error is None and speech_text and not q.text:
+            if len(clean_transcript_text(speech_text)) < 280:
+                scrape_error = ServiceError(502, "Extracted transcript text was too short to summarize reliably.")
+
         if scrape_error is not None:
-            if not q.allow_search_fallback:
+            # "Whatever means necessary": when direct scraping fails/returns too little, auto-fallback to
+            # grounded AI search if we have any identifying info and an AI provider configured.
+            can_fallback = bool(q.allow_search_fallback or q.speech_url or (q.speaker and q.title))
+            if not can_fallback:
                 raise scrape_error
             if self.engine is None and not get_secret("GROQ_API_KEY"):
-                raise ServiceError(503, "Gemini API credentials not configured.")
-            cache_key = f"fallback|{q.speech_url or ''}|{q.speaker or ''}|{q.title or ''}|{q.date or ''}|{q.verify_claims}"
+                raise scrape_error
+            cache_key = f"fallback|{q.speech_url or ''}|{q.speaker or ''}|{q.title or ''}|{q.date or ''}|{q.verify_claims}|v2"
 
             async def _compute_fallback() -> dict[str, Any]:
                 summary: SpeechSummary | None = None
                 gemini_err: str | None = None
                 groq_prompt = (
                     f"Summarize the public speech or essay by {q.speaker or 'the speaker'} "
-                    f"titled '{q.title or 'Speech'}' ({q.date or 'Unknown'}, URL: {q.speech_url or 'N/A'}). "
-                    "Write `overview` as a full 4-6 sentence paragraph stating their actual views and arguments. "
-                    "Focus on `keyword_patterns` (patterns in recurring keywords/phrases they use regarding specific issues), "
-                    "`claims_and_quotes` (main claims), and `current_event_views`."
+                    f"(date: {q.date or 'Unknown'}, source URL: {q.speech_url or 'N/A'}). "
+                    "Do NOT repeat or list titles/headlines. Write a full issue-by-issue summary of substantive views/arguments. "
+                    "Use keyword-focused issue analysis (economy/costs, debt/spending, immigration/elections, foreign policy, healthcare, reform). "
+                    "Focus on `issue_sections`, `overall_positions`, `claims_and_quotes`, and `current_event_views`."
                 )
-                if get_secret("GROQ_API_KEY") and not q.verify_claims:
-                    summary = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
-                if summary is None and self.engine is not None:
+                # Prefer Gemini for URL-only/no-transcript cases: grounded search can recover content when scraping fails.
+                if self.engine is not None:
                     try:
                         summary = await self.engine.summarize_speech_by_search(q)
                     except Exception as exc:
@@ -1321,13 +1348,14 @@ class CivicService:
                 if summary is None:
                     raise ServiceError(
                         502,
-                        f"Speech summarization failed ({gemini_err or 'No AI summarizer available'}).",
+                        f"Speech summarization failed ({gemini_err or self._last_groq_error or 'No AI summarizer available'}).",
                     )
                 return {
                     "summary": summary.model_dump(),
                     "char_count": 0,
                     "verified_claims": q.verify_claims,
                     "fallback_used": True,
+                    "provider": "gemini" if (self.engine is not None and gemini_err is None) else "groq",
                 }
 
             data, cached = await self.cache.get_or_compute(
@@ -1366,22 +1394,11 @@ class CivicService:
                 f"--- RELEVANT TRANSCRIPT PASSAGES (keyword-focused extract) ---\n{focus_text}"
             )
 
-            tried_groq = False
-            if get_secret("GROQ_API_KEY") and not q.verify_claims:
-                tried_groq = True
-                groq_res = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
-                if groq_res is not None:
-                    return {
-                        "summary": groq_res.model_dump(),
-                        "char_count": len(speech_text),
-                        "verified_claims": q.verify_claims,
-                        "provider": "groq",
-                    }
-
+            # Prefer Gemini when transcript is available (better synthesis). Groq is fallback.
             if self.engine is not None:
                 try:
                     summary = await asyncio.wait_for(
-                        self.engine.summarize_speech(q, speech_text), timeout=25.0
+                        self.engine.summarize_speech(q, speech_text), timeout=35.0
                     )
                     return {
                         "summary": summary.model_dump(),
@@ -1392,7 +1409,7 @@ class CivicService:
                 except Exception as exc:
                     gemini_err = _describe_exception(exc)
 
-            if get_secret("GROQ_API_KEY") and not tried_groq:
+            if get_secret("GROQ_API_KEY"):
                 groq_res = await self._groq_summarize_schema(groq_prompt, SpeechSummary)
                 if groq_res is not None:
                     if gemini_err:
@@ -1564,7 +1581,7 @@ class CivicService:
             return result.model_dump()
 
         data, cached = await self.cache.get_or_compute(
-            "speech_list:v3",
+            "speech_list:v4",
             cache_key,
             self.default_ttl,
             _compute,
@@ -1733,20 +1750,21 @@ class CivicService:
                     "full_text": clean_transcript_text(ft)[:2400],
                 }
             url = (item.url or "").strip()
-            if not url or "news.google.com/rss/articles/" in url.casefold():
+            if not url:
                 return None
             try:
-                txt = await asyncio.wait_for(fetch_speech_text(http, url), timeout=7.0)
+                txt = await asyncio.wait_for(fetch_speech_text(http, url), timeout=30.0)
                 cleaned = clean_transcript_text(txt)
                 if len(cleaned) < 80:
                     return None
                 return {"title": item.title, "date": item.date, "url": url, "full_text": cleaned[:2400]}
-            except Exception:
+            except Exception as exc:
+                print("[Speech retrieval]", url, type(exc).__name__, str(exc))
                 return None
 
         async def _compute() -> dict[str, Any]:
             prioritized = sorted(speeches, key=_fulltext_priority)
-            fetched = await asyncio.gather(*(_fetch_one(s) for s in prioritized[:8]))
+            fetched = await asyncio.gather(*(_fetch_one(s) for s in prioritized[:12]))
             transcripts = [f for f in fetched if f is not None]
             fetched_urls_all = {t["url"] for t in transcripts if t.get("url")}
             gemini_err: str | None = None
@@ -1797,23 +1815,7 @@ class CivicService:
                 f"Keyword-focused relevant passages ({len(focused_transcripts)}):\n{json.dumps(focused_transcripts, ensure_ascii=False)[:12600]}"
             )
 
-            tried_groq = False
-            if get_secret("GROQ_API_KEY") and not q.verify_claims:
-                tried_groq = True
-                groq_res = await self._groq_summarize_schema(groq_prompt, BroadSpeechSummary)
-                if groq_res is not None:
-                    groq_res.speeches_covered = sort_speeches_newest_first(
-                        groq_res.speeches_covered or ordered
-                    )
-                    self._finalize_briefing(groq_res, ordered, transcripts)
-                    return {
-                        "summary": groq_res.model_dump(),
-                        "speeches_count": len(speeches),
-                        "transcripts_fetched": len(transcripts),
-                        "verified_claims": q.verify_claims,
-                        "provider": "groq",
-                    }
-
+            # Prefer Gemini for broad synthesis when available (better long-context synthesis). Groq fallback.
             if self.engine is not None:
                 try:
                     summary = await asyncio.wait_for(
@@ -1824,7 +1826,7 @@ class CivicService:
                             topic=q.topic,
                             verify_claims=q.verify_claims,
                         ),
-                        timeout=25.0,
+                        timeout=35.0,
                     )
                     self._finalize_briefing(summary, ordered, transcripts)
                     return {
@@ -1837,7 +1839,7 @@ class CivicService:
                 except Exception as exc:
                     gemini_err = _describe_exception(exc)
 
-            if get_secret("GROQ_API_KEY") and not tried_groq:
+            if get_secret("GROQ_API_KEY"):
                 groq_res = await self._groq_summarize_schema(groq_prompt, BroadSpeechSummary)
                 if groq_res is not None:
                     groq_res.speeches_covered = sort_speeches_newest_first(
@@ -1878,28 +1880,17 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech_broad:v9",
+            "speech_broad:v11",
             cache_key,
             self.default_ttl,
             _compute,
-            should_cache=lambda v: not v.get("fallback_extractive"),
+            should_cache=lambda v: v.get("transcripts_fetched", 0) > 0 and not v.get("fallback_extractive"),
         )
         return {**data, "cached": cached}
 
     async def compare_politicians(self, q: ComparisonRequest) -> dict[str, Any]:
-        topic_suffix = f" Focus topics: {', '.join(q.topics)}" if q.topics else ""
-        queries = [
-            c.model_copy(
-                update={
-                    "topic": f"{c.topic}. {topic_suffix}".strip(". ")
-                    if c.topic
-                    else (topic_suffix or None)
-                }
-            )
-            if topic_suffix
-            else c
-            for c in q.candidates
-        ]
+        topic_suffix = ', '.join(q.topics) if q.topics else ''
+        queries = [c.model_copy(update=dict(topic=topic_suffix)) if topic_suffix else c for c in q.candidates]
 
         results = list(await asyncio.gather(*(self.research_candidate(c) for c in queries)))
 
@@ -1940,6 +1931,7 @@ class CivicService:
                         "For each topic, examine each politician's responses immediately after mentioning key terms "
                         "related to that topic in their reports and speeches to estimate their actual view "
                         "(write synthesized third-person viewpoint explanations, not raw quotes).\n"
+                        'Use only supplied evidence and source URLs. Apply identical criteria to every politician. Do not rank, score or recommend anyone. Do not infer positions from headlines, party affiliation or missing evidence. Explicitly report evidence gaps. '
                         f"Candidate bundles: {json.dumps(bundles, ensure_ascii=False)[:15500]}"
                     )
                     groq_synth = await self._groq_summarize_schema(groq_cmp_prompt, ComparisonSynthesis)
@@ -1954,9 +1946,10 @@ class CivicService:
 
             try:
                 comparison, _ = await self.cache.get_or_compute(
-                    "compare:v4", comp_key, self.default_ttl, _compute_comparison
+                    "compare:v5", comp_key, self.default_ttl, _compute_comparison
                 )
-            except Exception:
+            except Exception as exc:
+                print('[Comparison error]', _describe_exception(exc))
                 comparison = None
 
         response: dict[str, Any] = {

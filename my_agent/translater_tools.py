@@ -99,7 +99,7 @@ def _translate_cached(text: str, source: str, target: str) -> tuple[str, str]:
 
 
 def translate_text(text: str, target_language: str, source_language: str = "en") -> dict:
-    """Free machine translation without API keys or local Docker servers.
+    """Free machine translation without API keys or local servers.
 
     Uses `deep-translator` (GoogleTranslator) when installed and falls back to
     the free MyMemory REST API.

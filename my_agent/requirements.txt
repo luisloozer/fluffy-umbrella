@@ -10,3 +10,4 @@ deep-translator>=1.11.4
 # Optional: only needed locally if running `adk web` / `adk run` (agent.py handles missing google-adk gracefully)
 # google-adk>=1.0.0
 # google-cloud-translate>=3.15.0
+shapely>=2.0,<3
