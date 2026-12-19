@@ -204,13 +204,11 @@ def _compose_views_paragraph(speaker: str | None, sentences: list[str], fallback
     if sentences:
         body = " ".join(sentences[:5])
         return f"Across the retrieved remarks and writings, {who} outlines the following positions and arguments: {body}"
-    if fallback_titles:
-        joined = "; ".join(fallback_titles[:4])
-        return (
-            f"Retrieved public records for {who} include remarks and writings addressing {joined}. "
-            "Full transcript text could not be scraped directly from those source pages to extract verbatim policy paragraphs."
-        )
-    return f"No full-text speech or essay passages were available to summarize {who}'s views."
+    # Do not fall back to titles/headlines as "summary" content.
+    return (
+        f"Full transcript text was not available in the retrieved records for {who}, so a reliable issue-by-issue "
+        "summary could not be extracted from source passages. Open the linked sources directly for the speaker's own wording."
+    )
 
 
 _ISSUE_BUCKETS: dict[str, tuple[str, ...]] = {
@@ -418,9 +416,14 @@ def _extractive_philosophy(speaker: str | None, sections: list[IssueViewSection]
 
 
 def _estimate_views_from_keyword_context(
-    text: str, speaker: str | None = None, max_views: int = 5
+    text: str, speaker: str | None = None, max_views: int = 6
 ) -> list[str]:
-    """Infer synthesized views on topics by inspecting the speaker's response immediately after mentioning key terms."""
+    """Dictionary/keyword-based view estimator.
+
+    Finds where issue keywords appear in the transcript and summarizes the speaker's response
+    in the immediately following context (same/next sentence). This avoids title/headline leakage
+    and focuses on current-event/policy sections.
+    """
     clean = " ".join(clean_transcript_text(text).split())
     if not clean:
         return []
@@ -433,31 +436,38 @@ def _estimate_views_from_keyword_context(
     if not sentences:
         return []
 
-    estimated: list[tuple[int, str]] = []
+    estimated: list[tuple[int, int, str]] = []
     for issue, kws in _ISSUE_BUCKETS.items():
-        best_response = ""
         hits = 0
+        best = ""
+        best_score = -1
         for idx, sent in enumerate(sentences):
             low = sent.casefold()
-            matched_kw = next((kw for kw in kws if re.search(rf"\b{re.escape(kw)}\b", low)), None)
-            if not matched_kw:
+            matched = [kw for kw in kws if re.search(rf"\b{re.escape(kw)}\b", low)]
+            if not matched:
                 continue
-            hits += 1
-            if not best_response:
-                # Look at the clause immediately following the keyword, plus the next sentence if short.
-                pos = low.find(matched_kw)
+            hits += len(matched)
+            # Prefer a sentence that contains issue keywords AND a stance/action cue.
+            cue_score = sum(1 for w in ("support", "oppose", "must", "should", "will", "need", "propose", "plan", "protect", "cut", "reduce", "increase", "ban", "pass") if re.search(rf"\b{w}\b", low))
+            specificity = 1 if any(ch.isdigit() for ch in sent) else 0
+            score = (len(set(matched)) * 3) + (cue_score * 2) + specificity
+            if score > best_score:
+                # Capture context after the first matched keyword; include next sentence when it adds substance.
+                pos = low.find(matched[0])
                 after = sent[pos:].strip(" ,;:-")
-                if len(after) < 70 and idx + 1 < len(sentences):
-                    after = f"{after} {sentences[idx + 1]}"
-                # Strip quotation marks so output reads as a synthesized view estimate rather than a raw quote.
-                after_clean = after.replace('"', "").replace("“", "").replace("”", "").strip()
-                best_response = after_clean[:260].rstrip(" ,;:-")
-        if best_response:
-            estimated.append(
-                (hits, f"{issue}: Based on remarks following mentions of this issue, {who} emphasizes {best_response[0].lower() + best_response[1:] if len(best_response) > 1 else best_response}.")
-            )
-    estimated.sort(key=lambda x: x[0], reverse=True)
-    return [line for _, line in estimated[:max_views]]
+                if len(after) < 90 and idx + 1 < len(sentences):
+                    nxt = sentences[idx + 1]
+                    if not _BOILERPLATE_RE.search(nxt):
+                        after = f"{after} {nxt}".strip()
+                after_clean = after.replace('"', "").replace("“", "").replace("”", "").replace("'", "'").strip()
+                best = after_clean[:280].rstrip(" ,;:-")
+                best_score = score
+        if best:
+            # Render as a synthesized takeaway (not a quote, not a title).
+            lead = best[0].lower() + best[1:] if len(best) > 1 else best
+            estimated.append((hits, best_score, f"{issue}: Based on transcript passages mentioning this issue, {who}'s stated position emphasizes {lead}."))
+    estimated.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [line for _, _, line in estimated[:max_views]]
 
 
 def _extract_keyword_patterns(text: str, max_issues: int = 5) -> list[str]:
@@ -476,6 +486,55 @@ def _extract_keyword_patterns(text: str, max_issues: int = 5) -> list[str]:
             found.append((total, f"{issue} — recurring terms: {top_words}"))
     found.sort(key=lambda x: x[0], reverse=True)
     return [line for _, line in found[:max_issues]]
+
+
+def _extract_relevant_passages(text: str, *, topic: str | None = None, max_chars: int = 12000) -> str:
+    """Dictionary-based selector: keep passages around current-event/policy keywords.
+
+    This focuses summarization on sections where the speaker addresses issues (the response
+    around keyword mentions), instead of titles/navigation/boilerplate.
+    """
+    clean = " ".join(clean_transcript_text(text).split())
+    if not clean:
+        return ""
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(clean) if s.strip()]
+    if not sentences:
+        return clean[:max_chars]
+
+    wanted: list[str] = []
+    if topic:
+        wanted = [w for w in _WORD_RE.findall(topic.casefold()) if w not in _STOPWORDS and len(w) > 2]
+    keywords: set[str] = set(wanted)
+    for kws in _ISSUE_BUCKETS.values():
+        keywords.update(kws)
+
+    picked_idx: list[int] = []
+    seen: set[int] = set()
+    for i, sent in enumerate(sentences):
+        low = sent.casefold()
+        if _BOILERPLATE_RE.search(sent):
+            continue
+        if any(re.search(rf"\b{re.escape(kw)}\b", low) for kw in keywords):
+            # include previous/next sentences for local context (the response after mentioning the term)
+            for j in (i - 1, i, i + 1, i + 2):
+                if 0 <= j < len(sentences) and j not in seen:
+                    s = sentences[j].strip()
+                    if 35 <= len(s) <= 500 and not _BOILERPLATE_RE.search(s):
+                        seen.add(j)
+                        picked_idx.append(j)
+    if not picked_idx:
+        return clean[:max_chars]
+
+    picked_idx.sort()
+    out: list[str] = []
+    total = 0
+    for i in picked_idx:
+        s = sentences[i]
+        if total + len(s) + 1 > max_chars:
+            break
+        out.append(s)
+        total += len(s) + 1
+    return " ".join(out)
 
 
 def _coerce_summary_payload(raw: dict[str, Any], schema: type[Any]) -> dict[str, Any]:
@@ -1136,12 +1195,9 @@ class CivicService:
                 if (t.get("full_text") or t.get("excerpt"))
             )
         )
-        snippet_text = clean_transcript_text(
-            ". ".join(
-                f"{s.title}. {s.summary_snippet or ''}" for s in ordered if s.title or s.summary_snippet
-            )
-        )
-        rich_text = f"{combined_text}\n{snippet_text}".strip() if len(combined_text) >= 100 else snippet_text
+        # Use only real transcript/full-text for extractive analysis.
+        # Titles/snippets are metadata and often news headlines; never treat them as the speaker's views.
+        rich_text = combined_text
         sentences = _extract_viewpoint_sentences(rich_text, max_sentences=6)
         overview = hf_paragraph or _compose_views_paragraph(
             q.speaker, sentences, [s.title for s in ordered if s.title]
@@ -1174,15 +1230,16 @@ class CivicService:
             )
             for s in sentences[:5]
         ]
-        if not claims:
+        if not claims and sentences:
             claims = [
                 SpeechClaim(
-                    claim=f"{s.date}: {s.title}" + (f" — {s.summary_snippet}" if s.summary_snippet else ""),
+                    claim=s,
                     kind="verifiable_fact_claim",
-                    source_url=s.url or None,
+                    source_url=_find_url(s),
                 )
-                for s in ordered[:5]
+                for s in sentences[:5]
             ]
+        # Do not fabricate "claims" from titles/headlines when no transcript text was available.
         sources: list[AttributedSource] = []
         seen_urls: set[str] = set()
         for s in ordered:
@@ -1196,6 +1253,9 @@ class CivicService:
                         source_type="speech_or_statement",
                     )
                 )
+        main_themes = [sec.heading.split(". ", 1)[-1] for sec in sections[:6]]
+        if not main_themes and sentences:
+            main_themes = [s[:140] for s in sentences[:4]]
         return BroadSpeechSummary(
             speaker=q.speaker,
             overview=overview,
@@ -1209,7 +1269,7 @@ class CivicService:
             source_log=[SourceLogEntry(**e) for e in _build_source_log(ordered, fetched_urls)],
             keyword_patterns=_extract_keyword_patterns(rich_text),
             current_event_views=_estimate_views_from_keyword_context(rich_text, q.speaker),
-            main_themes=[s.title for s in ordered[:6]],
+            main_themes=main_themes,
             policy_proposals=[c.claim for c in claims if c.kind == "policy_proposal"][:4],
             evolution_or_consistency=[],
             claims_and_quotes=claims,
@@ -1271,31 +1331,39 @@ class CivicService:
                 }
 
             data, cached = await self.cache.get_or_compute(
-                "speech:v3", cache_key, self.default_ttl, _compute_fallback
+                "speech:v4", cache_key, self.default_ttl, _compute_fallback
             )
             return {**data, "cached": cached}
 
         assert speech_text is not None
         speech_text = clean_transcript_text(speech_text)
+        focus_text = _extract_relevant_passages(speech_text, max_chars=14500) or speech_text[:14500]
         digest = hashlib.sha256(speech_text.encode("utf-8")).hexdigest()
-        cache_key = f"{digest}|{q.speaker or ''}|{q.title or ''}|{q.date or ''}|{q.verify_claims}"
+        cache_key = f"{digest}|{q.speaker or ''}|{q.title or ''}|{q.date or ''}|{q.verify_claims}|focus-v2"
 
         async def _compute() -> dict[str, Any]:
             gemini_err: str | None = None
             groq_prompt = (
-                f"Analyze the speech or essay below by {q.speaker or 'the speaker'} "
-                f"(title: {q.title or 'Speech'}, date: {q.date or 'Unknown'}, url: {q.speech_url or ''}).\n"
-                "1. Populate `issue_sections` as lettered thematic sections (A., B., C....) covering every major "
-                "current-event or policy topic addressed in the speech. For each section include:\n"
-                "   - `heading`: lettered topic title (e.g. 'A. Economy, inflation, and affordability')\n"
-                "   - `thesis`: 1-2 sentence lead summary of what the speaker argues on that issue\n"
-                "   - `main_arguments`: 3-5 clear bullet points synthesizing their positions and reasoning\n"
-                "   - `dated_examples`: specific dated context citing this speech/venue\n"
+                f"Analyze the speech/remarks transcript below by {q.speaker or 'the speaker'} "
+                f"(date: {q.date or 'Unknown'}, source URL: {q.speech_url or ''}).\n"
+                "IMPORTANT: Do NOT list or repeat speech/essay titles, headlines, or source names as content. "
+                "Summarize the speaker's actual positions and arguments from the transcript text only.\n"
+                "Method (dictionary/keyword focus): identify passages where the speaker mentions issue keywords "
+                "(economy/inflation/costs, spending/debt, immigration/elections, foreign policy/security, healthcare/programs, "
+                "government reform/accountability, energy, education/families). For each mentioned issue, summarize what the speaker "
+                "says immediately after those mentions (their response/stance/proposal), not just that the topic appeared.\n"
+                "1. Populate `issue_sections` as lettered thematic sections (A., B., C....) covering major "
+                "current-event/policy topics actually addressed. For each section include:\n"
+                "   - `heading`: lettered issue category (e.g. 'A. Economy, inflation, and affordability')\n"
+                "   - `thesis`: 1-2 sentence synthesis of the speaker's position on that issue\n"
+                "   - `main_arguments`: 3-5 bullets explaining their reasoning, proposals, and stated priorities\n"
+                "   - `dated_examples`: include specific dated context from this source when available (date/venue) "
+                "and avoid using article titles as evidence\n"
                 "2. Populate `overall_positions` as concise labeled takeaways (e.g. 'Economic policy: ...').\n"
-                "3. Populate `attribution_note` distinguishing the speaker's stated political/economic arguments "
-                "from independently established causal facts.\n"
-                "4. Write `overview` as a cohesive 4-6 sentence executive paragraph and populate `claims_and_quotes`.\n\n"
-                f"--- CLEANED SPEECH / ESSAY TEXT ---\n{speech_text[:14500]}"
+                "3. Populate `attribution_note` distinguishing stated political/economic arguments from independently established causal facts.\n"
+                "4. Write `overview` as a cohesive 4-6 sentence executive paragraph stating substantive views/arguments; "
+                "do not mention titles. Populate `claims_and_quotes` with substantive claims/quotes from the transcript.\n\n"
+                f"--- RELEVANT TRANSCRIPT PASSAGES (keyword-focused extract) ---\n{focus_text}"
             )
 
             tried_groq = False
@@ -1685,7 +1753,6 @@ class CivicService:
             ordered = sort_speeches_newest_first(speeches)
             speech_meta = [
                 {
-                    "title": s.title,
                     "date": s.date,
                     "venue": s.venue_or_event,
                     "url": s.url,
@@ -1694,28 +1761,40 @@ class CivicService:
                 }
                 for s in ordered[:12]
             ]
+            # Keyword-focused extracts: locate issue mentions and include the surrounding response.
+            focused_transcripts = []
+            for t in transcripts:
+                ft = t.get("full_text") or ""
+                focused = _extract_relevant_passages(ft, topic=q.topic, max_chars=1800) if ft else ""
+                if focused:
+                    focused_transcripts.append(
+                        {
+                            "date": t.get("date"),
+                            "url": t.get("url"),
+                            "relevant_passages": focused,
+                        }
+                    )
             topic_line = f"Focus especially on: {q.topic}.\n" if q.topic else ""
             groq_prompt = (
                 f"Write a neutral political research briefing on {q.speaker} from the source material below.\n"
                 f"{topic_line}"
+                "IMPORTANT: Do NOT produce a list of speech/essay titles or headlines. Do NOT repeat source titles in the overview/themes. "
+                "Synthesize what the speaker actually said (positions, arguments, proposals) from the relevant passages.\n"
+                "Method (dictionary/keyword focus): for each major current-event/policy issue keyword area present "
+                "(economy/inflation/affordability, spending/debt, immigration/elections, foreign policy/security, healthcare/programs, "
+                "government reform/accountability, energy, education/families), locate the speaker's response around those mentions and summarize it.\n"
                 "Fields to populate:\n"
-                "- `overview`: Executive Overview, one concise paragraph naming their major priorities and recurring arguments.\n"
-                "- `issue_sections`: lettered categories (A., B., ...) chosen from: Healthcare and government programs; "
-                "Economy, inflation, and affordability; Immigration and election security; Foreign policy and national security; "
-                "Government accountability and congressional reform; Energy, climate, and infrastructure (add others only if the sources "
-                "support them). For each: `thesis` = central position; `main_arguments` = analytical bullets; "
-                "`policies_and_legislation` = specific bills/policies/proposals supported or opposed; `evidence` = 1-3 items each with "
-                "date, source (venue + title), source_type, an `analysis` of what the politician actually said and what it reveals, and url. "
-                "If the texts lack evidence for a category, still list it with thesis exactly "
-                "'Insufficient evidence in the retrieved sources to state a position.' and no invented content.\n"
-                "- `overall_positions`: 4-6 'Label: priority' items; `philosophy_synthesis`: a paragraph on how the positions connect to "
-                "their broader political philosophy; `attribution_note`.\n"
-                "Rules: Treat the politician's own words (official releases, floor remarks, transcripts, interviews) as primary evidence; "
-                "use news only as context. Do not copy headlines or snippets. Do not attribute a headline or a journalist's/columnist's "
-                "opinion to the politician. Do not infer a position from items marked 'snippet only'. Prefer the most recent material. "
-                "Avoid repeating the same point across categories.\n\n"
-                f"Source list ({len(speech_meta)}; kind in brackets):\n{json.dumps(speech_meta, ensure_ascii=False)[:3800]}\n\n"
-                f"Full texts read ({len(transcripts)}):\n{json.dumps(transcripts, ensure_ascii=False)[:11800]}"
+                "- `overview`: one concise executive paragraph naming major priorities/arguments (no titles).\n"
+                "- `issue_sections`: lettered categories (A., B., ...) by issue area. For each: `thesis` = central position; "
+                "`main_arguments` = 3-5 analytical bullets; `policies_and_legislation` = specific bills/policies/proposals supported or opposed; "
+                "`evidence` = 1-3 items each with date, source (venue/outlet), source_type, an `analysis` of what the politician actually said and what it reveals, and url. "
+                "Do not use titles/headlines as evidence. If texts lack evidence for a category, set thesis exactly "
+                "'Insufficient evidence in the retrieved sources to state a position.' and leave content empty.\n"
+                "- `overall_positions`: 4-6 'Label: priority' items; `philosophy_synthesis`: paragraph connecting positions; `attribution_note`.\n"
+                "Rules: Treat politician's own words as primary evidence; news only as context. No headline/title copying. No journalist-opinion attribution. "
+                "Do not infer positions from 'snippet only' items. Prefer most recent material. Avoid repeating points.\n\n"
+                f"Source metadata ({len(speech_meta)}; no titles included):\n{json.dumps(speech_meta, ensure_ascii=False)[:3200]}\n\n"
+                f"Keyword-focused relevant passages ({len(focused_transcripts)}):\n{json.dumps(focused_transcripts, ensure_ascii=False)[:12600]}"
             )
 
             tried_groq = False
@@ -1799,7 +1878,7 @@ class CivicService:
             }
 
         data, cached = await self.cache.get_or_compute(
-            "speech_broad:v8",
+            "speech_broad:v9",
             cache_key,
             self.default_ttl,
             _compute,
