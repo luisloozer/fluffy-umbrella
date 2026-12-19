@@ -956,18 +956,8 @@ class CivicService:
         if not api_key or self.http is None:
             return None
         self._last_groq_error = None
-        primary_model = get_secret("GROQ_MODEL", "llama-3.3-70b-versatile")
-        # Per-model (model_id, max_input_chars, max_output_tokens) tuned below Groq free-tier TPM limits
-        # (12k TPM on llama-3.3-70b-versatile, 30k TPM on llama-4-scout, 6k TPM on llama-3.1-8b-instant).
-        model_budgets: list[tuple[str, int, int]] = [
-            (primary_model, 17_500, 3300),
-        ]
-        for fb_model, fb_chars, fb_toks in (
-            ("meta-llama/llama-4-scout-17b-16e-instruct", 24_000, 2900),
-            ("llama-3.1-8b-instant", 9_000, 1750),
-        ):
-            if all(m != fb_model for m, _, _ in model_budgets):
-                model_budgets.append((fb_model, fb_chars, fb_toks))
+        primary_model = (get_secret("GROQ_MODEL") or "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+        model_budgets = [(primary_model, 17_500, 4096)]
 
         issue_sec_schema = (
             '"issue_sections": [{"heading": "A. Healthcare and government programs", '
