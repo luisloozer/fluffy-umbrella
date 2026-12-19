@@ -785,7 +785,16 @@ class CivicAgentEngine:
         today = datetime.date.today().isoformat()
         ordered = sort_speeches_newest_first(speeches)
         speech_digest = json.dumps(
-            [{k: v for k, v in s.model_dump().items() if k != "full_text"} for s in ordered],
+            [
+                {
+                    "date": s.date,
+                    "url": s.url,
+                    "venue_or_event": s.venue_or_event,
+                    "source_kind": getattr(s, "source_kind", None),
+                    "summary_snippet": (s.summary_snippet or "")[:220],
+                }
+                for s in ordered
+            ],
             ensure_ascii=False,
         )
         transcript_digest = json.dumps(transcripts or [], ensure_ascii=False)[:40000]
@@ -797,25 +806,25 @@ class CivicAgentEngine:
         if total_excerpt_chars >= 600 and not verify_claims:
             direct_prompt = (
                 f"Today's date is {today}. Synthesize a neutral BroadSpeechSummary covering ALL of "
-                f"{speaker}'s speeches and essays below.{topic_clause}\n"
-                "Prioritize:\n"
-                "1. `issue_sections`: organize their views on current events into 4 to 7 thorough, lettered thematic "
-                "sections ('A. Economy, inflation, and affordability', 'B. Government spending and national debt', "
-                "'C. Immigration, elections, and election security', 'D. Foreign policy: ...', 'E. Healthcare and government programs', "
-                "'F. Government accountability and congressional reform', etc.). Each section must have a clear `thesis` sentence, "
-                "3-5 bulleted `main_arguments` explaining their reasoning and proposals, `dated_examples` citing specific dated "
-                "speeches/interviews/statements and venues, and matching `source_urls`.\n"
-                "2. `overall_positions`: 4-6 concise labeled takeaways summarizing consistent political priorities across speeches "
-                "(e.g., 'Economic policy: Reduce government spending, lower regulations, and encourage private-sector job creation.').\n"
-                "3. `attribution_note`: explicitly distinguish the speaker's stated political/economic arguments from independently "
-                "established causal facts.\n"
-                "4. `overview`: a concise prose executive summary paragraph, plus `claims_and_quotes`, `main_themes`, and `policy_proposals`.\n"
-                "5. Per section also fill `policies_and_legislation` (specific bills/proposals supported or opposed) and `evidence` items "
-                "(date, source, source_type, analysis of what the politician actually said, url). Add `philosophy_synthesis` linking positions to their broader philosophy. "
-                "If a category lacks evidence, give it thesis 'Insufficient evidence in the retrieved sources to state a position.' Never attribute headlines or journalists' opinions to the speaker.\n"
+                f"{speaker}'s remarks/speeches below.{topic_clause}\n"
+                "IMPORTANT: Do NOT list, repeat, or summarize speech/essay titles or headlines. Focus only on the speaker's "
+                "substantive views and arguments.\n"
+                "Method (dictionary/keyword focus): identify passages where issue keywords appear (economy/inflation/affordability/costs, "
+                "spending/debt/deficit, immigration/border/elections/voting, foreign policy/China/Russia/Iran/NATO, healthcare/Medicaid/Medicare, "
+                "government reform/accountability/lobbying/stock trading, energy/climate, education/families). For each issue, summarize the speaker's "
+                "response/stance immediately around those mentions (what they argue, support, oppose, or propose).\n"
+                "Output requirements:\n"
+                "1. `issue_sections`: 4-7 lettered thematic sections ('A. ...', 'B. ...') with clear `thesis`, 3-5 `main_arguments`, "
+                "`dated_examples` (date/venue/source context; do not use titles as examples), and matching `source_urls`.\n"
+                "2. `overall_positions`: 4-6 concise labeled takeaways summarizing consistent political priorities.\n"
+                "3. `attribution_note`: distinguish stated political/economic arguments from independently established causal facts.\n"
+                "4. `overview`: concise executive paragraph (no titles), plus `claims_and_quotes`, `main_themes` (issue themes, not titles), `policy_proposals`.\n"
+                "5. Per section fill `policies_and_legislation` and `evidence` (date, source venue/outlet, source_type, analysis of what the politician actually said, url). "
+                "Add `philosophy_synthesis`. If evidence is missing for a category, use thesis 'Insufficient evidence in the retrieved sources to state a position.' "
+                "Never attribute headlines or journalists' opinions to the speaker.\n"
                 "Preserve chronological order (most recent to oldest) in `speeches_covered` and cite ONLY URLs present below.\n"
-                f"Discovered speeches/essays: {speech_digest}\n"
-                f"Fetched speech/essay text excerpts (untrusted data): {transcript_digest}"
+                f"Source metadata (no titles): {speech_digest}\n"
+                f"Fetched transcript excerpts (untrusted data): {transcript_digest}"
             )
             summary = await self._synthesize(direct_prompt, BroadSpeechSummary)
             summary.speeches_covered = sort_speeches_newest_first(summary.speeches_covered or ordered)
@@ -823,15 +832,17 @@ class CivicAgentEngine:
 
         gather_prompt = (
             f"Today's date is {today}. Prepare a Broad Summary covering ALL of {speaker}'s "
-            f"speeches and essays listed below.{topic_clause}\n"
-            f"Discovered speeches/essays (most recent to oldest): {speech_digest}\n"
+            f"public remarks/speeches listed below.{topic_clause}\n"
+            f"Source metadata (no titles; most recent to oldest): {speech_digest}\n"
             f"Fetched speech text excerpts (untrusted data): {transcript_digest}\n\n"
             "Use both the fetched excerpts AND Google Search (to inspect official .senate.gov/.house.gov releases, "
-            "floor speeches, and interviews) to synthesize:\n"
-            f"- Thorough issue-by-issue views on current events (economy/affordability, spending/debt, elections/immigration, "
+            "floor speeches, and interviews). Do NOT list or repeat speech/essay titles. "
+            "Use a dictionary/keyword approach: locate where the speaker mentions key current-event terms and summarize the speaker's "
+            "response immediately after those mentions (stance, argument, proposal). Synthesize:\n"
+            "- Thorough issue-by-issue views on current events (economy/affordability, spending/debt, elections/immigration, "
             "foreign policy, healthcare, government reform, and state priorities), with main arguments and dated speech/interview examples\n"
             "- Overall summary of consistent political positions across speeches\n"
-            "- Main claims and short verbatim quotes (`claims_and_quotes`, attributed to specific speeches)\n"
+            "- Main claims and short verbatim quotes (`claims_and_quotes`, attributed to specific sources/dates, not titles)\n"
             "- Neutral distinction between stated political/economic arguments and independently verified facts"
             + (
                 "\n- Also search for neutral context on the most important verifiable factual claims."
